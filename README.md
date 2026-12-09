@@ -85,7 +85,7 @@ Open an Issue with the newest file from `/switch/spelunkr/logs/` on your SD card
 - Requests identify themselves as `spelunkr-switch/1.0` and back off when something fails.
 
 ## Building
-devkitPro (devkitA64 + libnx) with the portlibs `switch-sdl2 switch-sdl2_ttf switch-ffmpeg switch-curl switch-pkg-config`, then in `desktop/`: `sh scripts/fetch-deps.sh && make -f Makefile.switch` (output: `build-switch/spelunkr.nro`). GitHub Actions builds it on every push (`.github/workflows/switch.yml`).
+devkitPro (devkitA64 + libnx) with the portlibs `switch-sdl2 switch-sdl2_ttf switch-ffmpeg switch-curl switch-pkg-config`, then in `desktop/`: `sh scripts/fetch-deps.sh && make -f Makefile.switch` (output: `build-switch/spelunkr.nro`). GitHub Actions builds it on every push (`.github/workflows/build.yml`).
 
 ## License
 GPL-3.0 (see `LICENSE`). Third-party components and fonts are listed in `THIRD_PARTY.md`.
