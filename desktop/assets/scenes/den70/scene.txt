@@ -1,0 +1,10 @@
+# made by scripts/make_scene.py from den70.mp4 (1280x720, 190 frames)
+name 1970s den
+era 70s
+order 30
+glass 0.7
+quad 521.5 334.0 751.7 334.0 749.1 513.0 522.2 513.0
+front 510 324 252 200
+glow 337 227 598 465
+patch 16 298 108 274 24 p0.h264
+patch 1008 318 272 94 24 p1.h264

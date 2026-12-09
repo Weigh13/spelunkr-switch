@@ -1,0 +1,5 @@
+The reaction images in reactions.bmp are Twemoji graphics:
+Copyright 2019 Twitter, Inc and other contributors (jdecked/twemoji).
+Licensed under CC-BY 4.0: https://creativecommons.org/licenses/by/4.0/
+Source: https://github.com/jdecked/twemoji (emoji 1f602, 1f480, 1f62e, 1f525, 2753, 1f622, 2764),
+rendered to 96 px and placed side by side; no other changes.

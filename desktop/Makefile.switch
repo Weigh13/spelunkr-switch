@@ -1,0 +1,86 @@
+# SPELUNKR for Nintendo Switch (unofficial homebrew) -> build-switch/spelunkr.nro
+#   Needs devkitPro (devkitA64 + libnx) and the portlibs:
+#     dkp-pacman -S switch-sdl2 switch-sdl2_ttf switch-ffmpeg switch-curl switch-pkg-config
+#   sh scripts/fetch-deps.sh && make -f Makefile.switch
+# Same app code as the PC build (src/) and the same core as the 3DS (3ds/source/core);
+# the differences live behind __SWITCH__ (src/platform_switch.c, a few lines in main.c).
+
+ifeq ($(strip $(DEVKITPRO)),)
+$(error DEVKITPRO is not set - install devkitPro or use the devkitpro/devkita64 image)
+endif
+
+CORE    := ../3ds/source/core
+ROMFS   := ../3ds/romfs
+QJS     := third_party/quickjs
+FAAD    := third_party/faad2
+OUT     := build-switch
+
+APP_TITLE   := SPELUNKR (unofficial)
+APP_AUTHOR  := TheLogicalShaman - fan app for spelunkr.tv
+APP_VERSION ?= 1.0.0
+
+LIBNX    := $(DEVKITPRO)/libnx
+PORTLIBS := $(DEVKITPRO)/portlibs/switch
+PREFIX   := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
+CC       := $(PREFIX)gcc
+PKGCONF  := $(PORTLIBS)/bin/aarch64-none-elf-pkg-config
+TOOLS    := $(DEVKITPRO)/tools/bin
+
+PKGS    := sdl2 SDL2_ttf libavcodec libavutil libswscale libcurl
+BUILD_ID ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
+UA      := spelunkr-switch/$(APP_VERSION) (Nintendo Switch; unofficial; +https://spelunkr.tv)
+
+ARCH    := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
+
+CORE_SRC := $(CORE)/tuner.c $(CORE)/spelunkr.c $(CORE)/http_curl.c $(CORE)/mp4demux.c $(CORE)/engine.c \
+            $(CORE)/log.c $(CORE)/audio.c $(CORE)/muzak.c $(CORE)/h264poc.c
+QJS_SRC  := $(QJS)/quickjs.c $(QJS)/libregexp.c $(QJS)/libunicode.c $(QJS)/dtoa.c $(wildcard $(QJS)/cutils.c)
+FAAD_SRC := $(wildcard $(FAAD)/libfaad/*.c)
+APP_SRC  := src/main.c src/dplayer.c src/ui.c src/guide.c src/guide_ui.c src/input.c src/favorites.c src/social.c src/sfx.c src/subs.c src/profiles.c src/views.c src/media.c src/mine.c src/link_host.c src/platform_switch.c
+SRC      := $(APP_SRC) $(CORE_SRC) $(QJS_SRC) $(FAAD_SRC)
+OBJ      := $(patsubst %.c,$(OUT)/obj/%.o,$(subst ../,up/,$(SRC)))
+
+CFLAGS  := -O2 -g -ffunction-sections $(ARCH) -D__SWITCH__ -DAUDIO_OUT_RATE=48000 \
+           -std=gnu11 -Wall -Wno-unused-function -Wno-unused-variable -Wno-sign-compare -Wno-misleading-indentation \
+           -include ../3ds/source/compat/newlib_compat.h \
+           -I$(CORE) -I$(QJS) -I$(FAAD)/include -I$(FAAD)/libfaad -Isrc -I$(LIBNX)/include -I$(PORTLIBS)/include \
+           -DHAVE_STDINT_H -DHAVE_STRING_H -DHAVE_INTTYPES_H -DHAVE_MEMCPY -DPACKAGE_VERSION=\"2.11.4\" \
+           -DBUILD_ID=\"$(BUILD_ID)\" -DSPK_USER_AGENT="\"$(UA)\"" -DPLATFORM_NAME=\"Switch\" \
+           $(shell $(PKGCONF) --cflags $(PKGS))
+LDFLAGS := -specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,-Map,$(OUT)/spelunkr.map -L$(LIBNX)/lib -L$(PORTLIBS)/lib
+LIBS    := $(shell $(PKGCONF) --libs --static $(PKGS)) -lnx -lm
+
+all: $(OUT)/spelunkr.nro
+
+$(OUT)/spelunkr.elf: $(OBJ)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
+
+$(OUT)/obj/third_party/%.o: CFLAGS += -w
+$(OUT)/obj/up/%.o: ../%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(OUT)/obj/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+# romfs: the same app files the PC build ships in assets/ (read from romfs: at run time)
+romfs:
+	@rm -rf $(OUT)/romfs && mkdir -p $(OUT)/romfs/fonts
+	cp $(ROMFS)/glue.js $(ROMFS)/chat-rooms.json assets/guide.js assets/mychannels.js assets/reactions.bmp assets/TWEMOJI.txt $(OUT)/romfs/
+	cp assets/fonts/*.ttf $(OUT)/romfs/fonts/
+	@[ ! -d assets/scenes ] || cp -r assets/scenes $(OUT)/romfs/
+	cp ../3ds/fonts/OFL-*.txt $(OUT)/romfs/fonts/ 2>/dev/null || true
+	@[ ! -f assets/cacert.pem ] || cp assets/cacert.pem $(OUT)/romfs/
+
+$(OUT)/spelunkr.nacp:
+	@mkdir -p $(OUT)
+	$(TOOLS)/nacptool --create "$(APP_TITLE)" "$(APP_AUTHOR)" "$(APP_VERSION) ($(BUILD_ID))" $@
+
+$(OUT)/spelunkr.nro: $(OUT)/spelunkr.elf $(OUT)/spelunkr.nacp romfs
+	$(TOOLS)/elf2nro $< $@ --icon=switch/icon.jpg --nacp=$(OUT)/spelunkr.nacp --romfsdir=$(OUT)/romfs
+	@ls -l $@
+
+clean:
+	rm -rf $(OUT)
+
+.PHONY: all romfs clean

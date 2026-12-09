@@ -1,0 +1,2 @@
+// The Windows .exe's own icon (Start menu, taskbar, Explorer). Built with windres (Makefile).
+1 ICON "spelunkr.ico"

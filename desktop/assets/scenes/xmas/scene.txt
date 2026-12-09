@@ -1,0 +1,16 @@
+# made by scripts/make_scene.py from xmas.mp4 (1280x720, 190 frames)
+name Christmas
+era 70s
+order 10
+glass 0.7
+quad 496.0 295.7 731.0 293.9 731.0 478.8 496.0 479.7
+front 486 284 256 208
+glow 308 183 611 483
+patch 1028 0 252 562 24 p0.h264 p0.png
+# snow outside: the window panes (clear glass); the frost and the frames stay in front of it
+snow 767 35 128 132
+snow 762 172 129 85
+snow 932 15 124 145
+snow 927 165 103 55
+snow 927 220 78 35
+patch 88 328 244 214 24 p2.h264

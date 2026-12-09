@@ -1,0 +1,10 @@
+# made by scripts/make_scene.py from parlor40.mp4 (1280x720, 190 frames)
+name 1940s parlor
+era 50s
+order 20
+glass 0.7
+quad 577.6 269.7 703.4 267.5 703.2 373.0 578.2 373.0
+front 567 258 149 126
+glow 477 205 327 274
+patch 788 0 124 192 24 p0.h264
+patch 24 212 112 236 24 p1.h264 p1.png

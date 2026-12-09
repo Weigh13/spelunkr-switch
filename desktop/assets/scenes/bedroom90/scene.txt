@@ -1,0 +1,10 @@
+# made by scripts/make_scene.py from bedroom90.mp4 (1280x720, 190 frames)
+name 1990s bedroom
+era 90s
+order 40
+glass 0.5
+quad 201.7 178.3 383.5 193.3 388.8 335.6 212.0 349.7
+front 190 170 208 189
+glow 53 76 486 446
+patch 464 228 70 134 24 p1.h264
+starfield 976 265 1094 265 1089 361 968 351
