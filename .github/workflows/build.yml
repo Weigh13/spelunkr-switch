@@ -1,0 +1,56 @@
+name: Switch
+
+# Builds SPELUNKR for Switch (spelunkr.nro). On a published release, the .nro is attached to it.
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  nro:
+    runs-on: ubuntu-24.04
+    container: devkitpro/devkita64:latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Unpack an uploaded source archive (source.tar)
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [ -f source.tar ]; then
+            tar -xf source.tar && rm -f source.tar
+            git config user.name "spelunkr-bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A && git commit -q -m "Unpack source" && git push
+          fi
+      - name: Install Switch libraries
+        if: hashFiles('desktop/Makefile.switch') != ''
+        run: |
+          dkp-pacman -S --noconfirm --needed \
+            switch-sdl2 switch-sdl2_ttf switch-ffmpeg switch-curl switch-pkg-config switch-freetype switch-harfbuzz || echo "package server unavailable - using the libraries in the image"
+      - name: Fetch third-party sources, fonts and CA certificates
+        if: hashFiles('desktop/Makefile.switch') != ''
+        working-directory: desktop
+        run: |
+          apt-get update -qq && apt-get install -y -qq git curl ca-certificates >/dev/null || true
+          sh scripts/fetch-deps.sh
+          curl -fsSL -o assets/cacert.pem https://curl.se/ca/cacert.pem
+      - name: Build spelunkr.nro
+        if: hashFiles('desktop/Makefile.switch') != ''
+        working-directory: desktop
+        run: make -f Makefile.switch -j4 BUILD_ID=$(git rev-parse --short HEAD)
+      - uses: actions/upload-artifact@v6
+        if: hashFiles('desktop/build-switch/spelunkr.nro') != ''
+        continue-on-error: true
+        with:
+          name: spelunkr-switch
+          retention-days: 7
+          path: desktop/build-switch/spelunkr.nro
+      - name: Attach spelunkr.nro to the release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: desktop/build-switch/spelunkr.nro
