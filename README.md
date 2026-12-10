@@ -8,7 +8,7 @@
 
 **Not made by or affiliated with spelunkr.tv.** All channels and programming belong to spelunkr.tv. Watch it on the web at **https://spelunkr.tv**.
 
-**Have a New 3DS?** There's **[SPELUNKR for 3DS](https://github.com/Weigh13/spelunkr-3ds)** too, and it doubles as a remote for this app (see below).
+**Also on:** [SPELUNKR for PC](https://github.com/Weigh13/spelunkr-pc) (Windows and Linux) and [SPELUNKR for 3DS](https://github.com/Weigh13/spelunkr-3ds), which doubles as a remote for this app (see below).
 
 <p align="center"><a href="https://www.youtube.com/@thelogicalshaman"><img src="docs/youtube-thumbnail.png" alt="SPELUNKR for Switch: cable TV on your Switch" width="640"></a></p>
 
@@ -81,8 +81,8 @@ Open an Issue with the newest file from `/switch/spelunkr/logs/` on your SD card
 ## How it works
 - The schedule comes from spelunkr.tv's published timetable (`data.spelunkr.tv/timetable.json` and its per-channel day files), so the app always matches the site.
 - Videos stream directly from the Internet Archive and are decoded with FFmpeg; the sound card is the clock, so picture and sound stay together.
-- It shares its tuner with SPELUNKR for 3DS, so a fix to one helps both.
-- Requests identify themselves as `spelunkr-switch/1.0` and back off when something fails.
+- It shares its tuner with SPELUNKR for 3DS and PC, so a fix to one helps all three.
+- Requests identify themselves as `spelunkr-switch/1.0.1` and back off when something fails.
 
 ## Building
 devkitPro (devkitA64 + libnx) with the portlibs `switch-sdl2 switch-sdl2_ttf switch-ffmpeg switch-curl switch-pkg-config`, then in `desktop/`: `sh scripts/fetch-deps.sh && make -f Makefile.switch` (output: `build-switch/spelunkr.nro`). GitHub Actions builds it on every push (`.github/workflows/build.yml`).
