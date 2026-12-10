@@ -224,6 +224,9 @@ static float cur_zoom = 1.0f;
 static uint64_t zoom_osd_until;
 static float rs_x, rs_y;                // the right stick (-1..1, 0 inside the dead zone)
 static float book_lower;                // how far the TV-guide book is lowered (the right stick; 0 = held up)
+// Mouse versions of the stick-only controls (PC): drag the chat panel's left edge to size it, drag the
+// TV-guide book down to see the TV past it (a press that doesn't move is still a click on the book).
+static struct { int what; float x0, y0, v0; bool moved; } mdrag;   // what: 0 none, 1 chat edge, 2 book
 #define BOOK_LOWER_MAX 416.0f              // lowered all the way, the book covers about the bottom third
 static float clampf_(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 static float zoom_stick;              // the left stick held up / down while watching (-1..1)
@@ -867,7 +870,10 @@ static void draw_hints(float alpha) {
     H[nh].key = in_label(A_FAVORITE); H[nh].k = SDLK_b; H[nh++].what = "\xE2\x98\x85";
     H[nh].key = in_label(A_CHAT); H[nh].k = SDLK_t; H[nh++].what = "Chat";
     H[nh].key = in_label(A_VIEWS); H[nh].k = SDLK_p; H[nh++].what = "TVs";
-    if (!in_pad_mode()) { H[nh].key = in_label(A_FULLSCREEN); H[nh].k = SDLK_f; H[nh++].what = "Fullscreen"; }
+    // On a TV set the bar stays between the set's side panels (their knobs and labels sat under
+    // the SPELUNKR mark - PC 5db8246), so the mark and the Fullscreen hint step aside there.
+    bool framed = view_is_frame(shown_view) && !zoomed;
+    if (!in_pad_mode() && !framed) { H[nh].key = in_label(A_FULLSCREEN); H[nh].k = SDLK_f; H[nh++].what = "Fullscreen"; }
     H[nh].key = in_label(A_MENU); H[nh].k = SDLK_ESCAPE; H[nh++].what = "Menu";
     // Measure first: the row must never run into the SPELUNKR mark on the left (or itself) -
     // with longer key names (a controller's "L-stick", a rebound key) the gaps close up first,
@@ -882,12 +888,12 @@ static void draw_hints(float alpha) {
     char fl[64]; snprintf(fl, sizeof(fl), "FOR %s \xC2\xB7 UNOFFICIAL", PLATFORM_NAME);
     for (char* q = fl; *q; q++) if (*q >= 'a' && *q <= 'z') *q -= 32;
     float fl_w = ui_text_width(FONT_UI_BOLD, 11, fl);
-    float right = UI_W - 56;
+    float right = framed ? 1108 : UI_W - 56;
     float left_full = 56 + logo_w + 14 + fl_w + 28, left_logo = 56 + logo_w + 28;
     float gap = 26;
-    int logo = 2;                                       // 2: mark + line, 1: mark only, 0: neither
+    int logo = framed ? 0 : 2;                          // 2: mark + line, 1: mark only, 0: neither
     for (;;) {
-        float left = logo == 2 ? left_full : logo == 1 ? left_logo : 40;
+        float left = logo == 2 ? left_full : logo == 1 ? left_logo : framed ? 172 : 40;
         float avail = right - left;
         gap = nh > 1 ? (avail - need) / (nh - 1) : 26;
         if (gap > 26) gap = 26;
@@ -1287,6 +1293,11 @@ static void draw_chat(void) {
     }
     ui_round_rect(x, y, w, h, 18, rgba(C_INK, 215));
     ui_round_outline(x, y, w, h, 18, 1, rgba(0xFFFFFF, 26));
+    if (!in_pad_mode()) {                                     // a grip: drag the edge to size the panel
+        bool grip_hot = mdrag.what == 1 || (fabsf(chat_ui.mouse_x - x) < 10 && chat_ui.mouse_y > y && chat_ui.mouse_y < y + h);
+        ui_round_rect(x - 6, y + h / 2 - 32, 12, 64, 6, rgba(C_INK, 230));
+        ui_round_rect(x - 2, y + h / 2 - 24, 4, 48, 2, rgba(grip_hot ? C_GOLD : 0xFFFFFF, grip_hot ? 240 : 120));
+    }
     Chan c = cur_chan();
     char head[96]; snprintf(head, sizeof(head), "CHAT \xC2\xB7 %s", chlabel(c.dial, c.name));
     ui_text_fit(FONT_UI_BOLD, FT, x + 22, y + 18, rgba(C_GOLD, 255), ALIGN_LEFT, w - 44, head);
@@ -1332,7 +1343,7 @@ static void draw_chat(void) {
     char hint[120];
     if (in_pad_mode()) snprintf(hint, sizeof(hint), "R stick scroll \xC2\xB7 L stick size \xC2\xB7 %s pick \xC2\xB7 %s send \xC2\xB7 %s close",
                                 in_nav_label(1), in_nav_label(2), in_nav_label(3));
-    else snprintf(hint, sizeof(hint), "\xE2\x86\x91\xE2\x86\x93 scroll \xC2\xB7 %s pick \xC2\xB7 %s send \xC2\xB7 %s close", in_nav_label(1), in_nav_label(2), in_label(A_CHAT));
+    else snprintf(hint, sizeof(hint), "\xE2\x86\x91\xE2\x86\x93 scroll \xC2\xB7 drag edge: size \xC2\xB7 %s pick \xC2\xB7 %s send \xC2\xB7 %s close", in_nav_label(1), in_nav_label(2), in_label(A_CHAT));
     ui_text_fit(FONT_UI, FS, x + 16, y + h - 22, rgba(C_DIM, 255), ALIGN_LEFT, w - 32, hint);
 }
 
@@ -3074,7 +3085,8 @@ static const char* menu_help(int it) {
     case M_VIEW: return "Watch on a period TV set: 50s, 70s, 80s or 90s. Turn its knobs, punch in channels, flip its Spelunk switch.";
     case M_ROOM: return "Put the TV in a room. The set above stays for when the room is off. V or swipe sideways; double tap for full screen.";
     case M_ERA: return "Each set and room colours the picture like a TV of its time: 1950s black and white, 1970s warm, 1980s cool.";
-    case M_RGUIDE: return "In a room, the guide is a TV-guide book you hold and leaf through, or the full-screen guide.";
+    case M_RGUIDE: return in_pad_mode() ? "In a room, the guide is a TV-guide book you hold and leaf through (right stick down lowers it), or the full-screen guide."
+                                        : "In a room, the guide is a TV-guide book you hold and leaf through (drag it down or Shift+Down to see the TV), or the full-screen guide.";
     case M_ZOOM: return "Zoom into this tape's picture (remembered for it). Left stick up / down, Z and X, the mouse wheel or a pinch.";
     case M_SCENES: return "Rooms of your own go in here - the README in it says how.";
     case M_DIM: return "Darkens everything on screen - easier on the eyes at night.";
@@ -3917,6 +3929,15 @@ int main(int argc, char** argv) {
             else if (e.type == SDL_MOUSEMOTION) {
                 hints_until = now + 3000; chat_ui.mouse_x = (float)e.motion.x; chat_ui.mouse_y = (float)e.motion.y;
                 if (knob.which && !tf.on) knob_move((float)e.motion.x, (float)e.motion.y);
+                if (mdrag.what == 1) {                            // the chat's edge: width follows the mouse
+                    float sc = clampf_((UI_W - 20 - (float)e.motion.x) / 410.0f, 0.8f, 1.7f);
+                    sc = roundf(sc * 20) / 20;
+                    if (sc != cfg.chat_scale) { cfg.chat_scale = sc; chat_ui.size_dirty = true; }
+                } else if (mdrag.what == 2) {                     // the book: down lowers it
+                    float dy = (float)e.motion.y - mdrag.y0;
+                    if (fabsf(dy) > 8) mdrag.moved = true;
+                    if (mdrag.moved) book_lower = clampf_(mdrag.v0 + dy, 0, BOOK_LOWER_MAX);
+                }
             }
             else if (e.type == SDL_CONTROLLERDEVICEADDED) {
                 SDL_GameController* gc = SDL_GameControllerOpen(e.cdevice.which);
@@ -3976,15 +3997,31 @@ int main(int argc, char** argv) {
             else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT && gui.open) {
                 char id[64] = "";
                 float gx = (float)e.button.x, gy = (float)e.button.y;
-                if (book_shown) { book_click(gx, gy); continue; }        // the TV-guide book in a room
+                if (book_shown && e.button.windowID == SYNTH_KEY) { book_click(gx, gy); continue; }   // (a tap: touch has its own drags)
+                if (book_shown) { mdrag.what = 2; mdrag.x0 = gx; mdrag.y0 = gy; mdrag.v0 = book_lower; mdrag.moved = false; continue; }   // the book: a click on let-go, or a drag
                 int r = gui_click(&gui, G, gx, gy, guide_now_ms(), id, sizeof(id));
                 if (r == 3) { wm_open_guide(); continue; }
                 if (r == 4) { spelunk(); gui_open(&gui, G, cfg.last, guide_now_ms()); continue; }
                 if (r) gui.open = false;
                 if (r == 2 && strcmp(id, cfg.last)) tune(id);
             }
+            else if (e.type == SDL_MOUSEBUTTONUP && e.button.button == SDL_BUTTON_LEFT && mdrag.what) {
+                if (mdrag.what == 2 && !mdrag.moved && gui.open && book_shown) book_click(mdrag.x0, mdrag.y0);
+                if (mdrag.what == 1 && chat_ui.size_dirty) { chat_ui.size_dirty = false; config_save(); log_printf("chat: size %.0f%% (mouse)", cfg.chat_scale * 100); }
+                mdrag.what = 0;
+            }
+            else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT && chat_ui.open && !gui.open && !menu.open && !wm.open && !pk.open &&
+                     e.button.windowID != SYNTH_KEY && fabsf((float)e.button.x - CHAT_X) < 10 && e.button.y > 24 && e.button.y < UI_H - 76) {
+                mdrag.what = 1; mdrag.x0 = (float)e.button.x; mdrag.moved = false;     // grabbed the chat's edge
+            }
+            else if (e.type == SDL_MOUSEWHEEL && gui.open && book_shown && (SDL_GetModState() & KMOD_SHIFT))
+                book_lower = clampf_(book_lower - e.wheel.y * 52.0f, 0, BOOK_LOWER_MAX);   // Shift+wheel: lower / lift the book
             else if (e.type == SDL_MOUSEWHEEL && gui.open && book_shown) { char id_[64]; gui_key(&gui, G, e.wheel.y > 0 ? SDLK_UP : SDLK_DOWN, guide_now_ms(), id_, sizeof(id_)); }
             else if (e.type == SDL_MOUSEWHEEL && gui.open) gui_wheel(&gui, G, e.wheel.y);
+            else if (e.type == SDL_MOUSEWHEEL && chat_ui.open && chat_ui.mouse_x >= CHAT_X && (SDL_GetModState() & KMOD_CTRL)) {
+                float sc = clampf_(cfg.chat_scale + (e.wheel.y > 0 ? 0.1f : -0.1f), 0.8f, 1.7f);   // Ctrl+wheel: chat size
+                if (sc != cfg.chat_scale) { cfg.chat_scale = sc; config_save(); log_printf("chat: size %.0f%% (wheel)", sc * 100); }
+            }
             else if (e.type == SDL_MOUSEWHEEL && chat_ui.open && chat_ui.mouse_x >= CHAT_X) chat_scroll(e.wheel.y * 60.0f);
             else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT && !gui.open && !menu.open && !wm.open &&
                      e.button.windowID != SYNTH_KEY && knob_start((float)e.button.x, (float)e.button.y)) {}   // (the mouse turns a knob)
@@ -4020,6 +4057,9 @@ int main(int argc, char** argv) {
                 else if (hit(&live_hit[0], mx, my) || hit(&live_hit[1], mx, my)) go_live();
                 else watch_tap(mx, my, now);
             }
+            else if (e.type == SDL_KEYDOWN && gui.open && book_shown && (e.key.keysym.mod & KMOD_SHIFT) &&
+                     (e.key.keysym.sym == SDLK_UP || e.key.keysym.sym == SDLK_DOWN))   // Shift+Down lowers the book, Shift+Up lifts it
+                book_lower = clampf_(book_lower + (e.key.keysym.sym == SDLK_DOWN ? 104.0f : -104.0f), 0, BOOK_LOWER_MAX);
             else if (e.type == SDL_KEYDOWN && gui.open && !(e.key.keysym.sym >= SDLK_0 && e.key.keysym.sym <= SDLK_9)) {
                 SDL_Keycode gk = e.key.keysym.sym;
                 bool synth = e.key.windowID == SYNTH_KEY;

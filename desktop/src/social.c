@@ -196,10 +196,16 @@ static int worker(void* arg) {
             chat_poke = 0;
             last_chat = now;
             snprintf(chat_cid, sizeof(chat_cid), "%s", cid);
-            if (fetch_chat(h, e, spk, cid)) chat_retries = 0;
+            static int chat_fails;                         // in a row, after the quick retries
+            if (fetch_chat(h, e, spk, cid)) chat_retries = 0, chat_fails = 0;
             else if (chat_retries < 2) {                   // a 503 now and then: try again in 3 s, not a full round
                 chat_retries++;
                 last_chat = now - CHAT_EVERY_MS + 3000;
+            } else {                                       // still failing: back off (12 s, 24 s ... 2 min), like the 3DS
+                if (chat_fails < 5) chat_fails++;
+                uint64_t wait = (uint64_t)CHAT_EVERY_MS << chat_fails;
+                if (wait > 120000) wait = 120000;
+                last_chat = now - CHAT_EVERY_MS + wait;
             }
         }
         // Reactions for the tape on screen: one small file, again every minute.

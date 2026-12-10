@@ -147,6 +147,7 @@ static int worker(void* arg) {
     GuideData* g = malloc(sizeof(GuideData));
     uint32_t version = 0, mine_v = 0;
     uint64_t next = 0;
+    int fails = 0;                                         // lineup loads failed in a row
     while (!quit && spk && g) {
         uint64_t t = SDL_GetTicks64();
         if (mine_version() != mine_v) {                    // my channels changed: the script gets the new list
@@ -190,10 +191,15 @@ static int worker(void* arg) {
                 SDL_UnlockMutex(lk);
                 log_printf("guide: %d channels, %d programmes%s", g->nch, g->nent, missing ? " (some files missing)" : "");
                 next = t + REFRESH_MS;
+                fails = 0;
             } else {
-                log_printf("guide: lineup unavailable (%s) - retrying", spk_error(spk));
+                // Back off while it keeps failing (5 s, 10 s, 20 s ... 2 min), like the 3DS; reset on success.
+                uint64_t wait = 5000ull << (fails < 5 ? fails : 5);
+                if (wait > 120000) wait = 120000;
+                if (fails < 5) fails++;
+                log_printf("guide: lineup unavailable (%s) - retrying in %d s", spk_error(spk), (int)(wait / 1000));
                 set_status("Waiting for the network...");
-                next = t + 5000;
+                next = t + wait;
             }
         }
         if (tq.state == 1) {

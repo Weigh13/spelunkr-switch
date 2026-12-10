@@ -264,7 +264,8 @@ static void bezel_lip(uint32_t c) {                               // the inner l
 static void button(float x, float y, float w, float h, float r, uint32_t top, uint32_t bot) {
     soft(x + 2, y + 3, w, h, r, 5, 0x000000, 0.4f);
     rrect(x, y, w, h, r, VG(top, bot, y, y + h), 1);
-    rrect(x + 2, y + 1, w - 4, 3, 2, SOL(0xFFFFFF), 0.18f);
+    if (r * 2 >= h - 1) rrect(x + w * 0.3f, y + 3, w * 0.4f, 3, 1.5f, SOL(0xFFFFFF), 0.18f);   // round: a short highlight inside the curve
+    else rrect(x + 2, y + 1, w - 4, 3, 2, SOL(0xFFFFFF), 0.18f);   // (a full-width one stuck out over the 90s power button)
 }
 
 // Realism passes shared by the sets: a light from above, worn edges, a fine grain, the depth
