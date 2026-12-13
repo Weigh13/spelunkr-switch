@@ -23,7 +23,12 @@
 **Added for the Switch**
 - Retro TV sets (50s to 90s) and cozy rooms to watch them in, or plain full screen
 - Your New 3DS as the remote and second screen
-- Captions, favorites, profiles, a sleep timer and a TV-guide book
+- **Picture-in-picture** (new in v1.1): a second channel or a mini guide in the corner, in three sizes. Flip its channel with the right stick and swap it onto the big screen with **B**
+- **Hardware video decoding** (new in v1.1): the Switch's own video chip plays the picture, so HD tapes run smoothly. When a tape is too big anyway, the app finds a smaller copy of it on archive.org
+- Bulletins that crawl along the bottom when a new channel starts or a favorite show comes on
+- Show facts on the info banner (from Wikipedia and the Internet Archive), auto volume to even out loud and quiet tapes, and a Stats page
+- Captions, favorites, profiles, a sleep timer, a TV-guide book and a lock for the controls (handy with little kids)
+- **Updates itself** from this page (new in v1.1): Menu > APP > Updates
 
 ## Install
 You need a Switch that runs homebrew (Atmosphère and the Homebrew Menu).
@@ -33,6 +38,8 @@ You need a Switch that runs homebrew (Atmosphère and the Homebrew Menu).
 3. Open the Homebrew Menu and start **SPELUNKR (unofficial)**. For the most memory, start the Homebrew Menu from a game (hold **R** while launching one) rather than from the Album.
 
 Settings, the channel cache and logs are kept in `/switch/spelunkr/` on the SD card.
+
+**Updating:** from v1.1 on, SPELUNKR checks this page for new versions. Open **Menu > APP > Updates** and press **A**: it downloads the new `spelunkr.nro`, checks it against GitHub, and swaps it in when SPELUNKR closes. Then start it again. (Coming from v1.0.x? Copy the new `spelunkr.nro` over the old one this once.)
 
 ## Controls
 | Button | Does |
@@ -45,10 +52,15 @@ Settings, the channel cache and logs are kept in `/switch/spelunkr/` on the SD c
 | **Y** | Spelunk (random channel) |
 | **ZR** | Chat and reactions |
 | **ZL** | TV sets and rooms |
+| **R-stick left / right** | Picture-in-picture: off, second channel, mini guide |
+| **R-stick up / down** | Picture-in-picture channel (or scroll the mini guide) |
+| **B** with a picture-in-picture | Swap it onto the big screen (or watch the channel picked in the mini guide) |
 | **R-stick press** | Favorite / hide menu |
 | **L-stick press** | Back to live |
 | **+** | Pause |
 | **−** | Menu (settings) |
+
+The screen dimmer and the picture-in-picture size are in the Menu. **Menu > CHANNELS > Lock controls** locks the buttons; hold **L + R** and press **Y** to unlock.
 
 ## 3DS remote
 <p align="center"><img src="docs/3ds-remote.jpg" alt="Your 3DS is the remote: SPELUNKR for 3DS showing what is on and changing channels on SPELUNKR for Switch" width="100%"></p>
@@ -80,9 +92,9 @@ Open an Issue with the newest file from `/switch/spelunkr/logs/` on your SD card
 
 ## How it works
 - The schedule comes from spelunkr.tv's published timetable (`data.spelunkr.tv/timetable.json` and its per-channel day files), so the app always matches the site.
-- Videos stream directly from the Internet Archive and are decoded with FFmpeg; the sound card is the clock, so picture and sound stay together.
+- Videos stream directly from the Internet Archive. FFmpeg decodes them on the Switch's hardware video decoder (NVDEC), and SPELUNKR runs its own sound thread; the sound card is the clock, so picture and sound stay together, and sound that stalls recovers by itself.
 - It shares its tuner with SPELUNKR for 3DS and PC, so a fix to one helps all three.
-- Requests identify themselves as `spelunkr-switch/1.0.1` and back off when something fails.
+- Requests identify themselves as `spelunkr-switch/1.1.0` and back off when something fails.
 
 ## Building
 devkitPro (devkitA64 + libnx) with the portlibs `switch-sdl2 switch-sdl2_ttf switch-ffmpeg switch-curl switch-pkg-config`, then in `desktop/`: `sh scripts/fetch-deps.sh && make -f Makefile.switch` (output: `build-switch/spelunkr.nro`). GitHub Actions builds it on every push (`.github/workflows/build.yml`).
