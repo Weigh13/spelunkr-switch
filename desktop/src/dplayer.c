@@ -20,6 +20,8 @@ double guide_now_ms(void);
 #include "http.h"
 #include "audio.h"
 #include "log.h"
+#include "hwdec.h"
+#include "platform.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
@@ -123,6 +125,11 @@ static volatile int    vb_gen; static volatile double vb_bytes, vb_t0, vb_t1;   
 static double cushion_ms;
 static volatile int st_w, st_h;
 static float vol_gain = 1.0f;
+// Auto volume (3DS parity): loud tapes down, quiet ones up. The level is measured in the sound
+// callback and the gain eases toward it over a second or two, so it never pumps between words.
+static bool  auto_vol;
+static float auto_g = 1.0f;
+static double auto_lvl;
 static bool  muted, paused;
 static int   av_offset_ms;
 
@@ -176,9 +183,11 @@ static void s_program(void* u, const TunerProgram* p) {
     SDL_UnlockMutex(qm);
     push(s->gen, 'P', p->pts_ms, p, sizeof(*p));
 }
+static volatile int seg_h_now;               // the tape being played: its picture height (0 = none yet)
 static void s_video_start(void* u, uint16_t w, uint16_t h, uint16_t dw, uint16_t dh, double fps,
                           double first, double show, double until) {
     Session* s = u;
+    if (s->gen == cur_gen) seg_h_now = h;
     VSeg v = { w, h, dw ? dw : w, dh ? dh : h, fps > 0 ? fps : 29.97, first, show, until };
     push(s->gen, 'S', first, &v, sizeof(v));
 }
@@ -323,6 +332,15 @@ static int tuner_thread(void* arg) {
     memset(&tc, 0, sizeof(tc));
     tc.max_width = 4096;                 // a PC decodes anything archive.org has
     tc.max_height = 2304;
+#ifdef __SWITCH__
+    // Without the hardware decoder the Switch's cores struggle past 720 lines: still play those,
+    // but first ask archive.org for a smaller copy of the same tape.
+    if (!hwdec_available()) { tc.soft_width = 1280; tc.soft_height = 720; }
+#endif
+    {   // tests: SPELUNKR_TEST_SOFT=WxH (the smaller-copy search on a PC)
+        const char* e = getenv("SPELUNKR_TEST_SOFT"); unsigned w, h;
+        if (e && sscanf(e, "%ux%u", &w, &h) == 2) { tc.soft_width = (uint16_t)w; tc.soft_height = (uint16_t)h; }
+    }
     tc.now_ms = unix_ms_local;
     {   // A first guess at the tune time, so the tuner starts about where live will be when
         // the picture is ready (real tunes here take 3-7 s, mostly archive.org round trips).
@@ -389,6 +407,7 @@ static void reap_sessions(bool wait_all) {
 // ---------------------------------------------------------------- audio (master clock)
 
 static SDL_AudioDeviceID adev;
+static int own_audio;                  // Switch: our own sound output (plat_audio_start), not SDL's
 static uint32_t a_off;                 // bytes already played from aq.head
 static double   cb_pts = -1;           // stream time of the first sample of the last buffer
 static uint64_t cb_ticks;
@@ -533,8 +552,9 @@ void dp_play_sfx(const int16_t* pcm, int n, int voice, float gain) {
 }
 
 static void mix_fx(int16_t* out, int frames) {        // (qm held)
+    // The dial clunk and static follow the TV's volume all the way down (Switch 12-11: with the
+    // volume low, a channel change was much louder than the show - it used to stop at 60%).
     float vol = muted ? 0.0f : (vol_gain < 1.5f ? vol_gain : 1.5f);
-    if (vol > 0 && vol < 0.6f) vol = 0.6f;            // (the dial and its static stay audible at low volume)
     const double step = 22050.0 / AUDIO_OUT_RATE;
     for (int v = 0; v < 2; v++) {
         if (!fx[v].pcm) continue;
@@ -556,9 +576,10 @@ static volatile uint32_t cb_count;
 static volatile int dec_lighten;            // the sound starved: decode lighter (audio_watchdog)
 static SDL_AudioSpec audio_want;           // the sound device calling back (the watchdog in dp_update)
 static uint64_t ready_wait_since;             // sound ready but playback not started (lock_to_live waiting)
+static volatile int pumping;                // audio_cb run by dp_update for a dead sound device (see audio_watchdog)
 static void audio_cb(void* u, Uint8* stream, int len) {
     (void)u;
-    cb_count++;
+    if (!pumping) cb_count++;
     int16_t* out = (int16_t*)stream;
     int frames = len / 4, w = 0;
     double first = -1;
@@ -588,8 +609,9 @@ static void audio_cb(void* u, Uint8* stream, int len) {
         }
     }
     if (state != DP_PLAYING || paused) { memset(stream, 0, (size_t)len); mix_waiting((int16_t*)stream, len / 4); mix_fx((int16_t*)stream, len / 4); SDL_UnlockMutex(qm); return; }
-    float g = muted ? 0.0f : vol_gain;
+    float g = muted ? 0.0f : vol_gain * (auto_vol ? auto_g : 1.0f);
     int gq = (int)(g * 256);
+    double ss = 0; uint32_t sn = 0;
     while (w < frames) {
         Packet* p = aq.head;
         if (!p) break;
@@ -599,10 +621,12 @@ static void audio_cb(void* u, Uint8* stream, int len) {
         if (first < 0) first = p->pts + (a_off / 4) * 1000.0 / AUDIO_OUT_RATE;
         const int16_t* src = (const int16_t*)(p->data + a_off);
         for (uint32_t k = 0; k < take * 2; k++) {
+            ss += (double)src[k] * src[k];
             int v = (src[k] * gq) >> 8;
             out[w * 2 + k] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
         }
         w += take;
+        sn += take * 2;
         a_off += take * 4;
         if (a_off >= p->len) { free(q_pop(&aq)); a_off = 0; }
     }
@@ -614,6 +638,15 @@ static void audio_cb(void* u, Uint8* stream, int len) {
             buffering_since = SDL_GetTicks64();
             last_dry_at = buffering_since;
             log_printf("player: buffering (stream ran dry at %.1f s)", clock_last / 1000);
+        }
+    }
+    if (auto_vol && sn) {
+        double rms = sqrt(ss / sn);
+        if (rms > 150) {                                   // (not silence: a pause doesn't push the gain up)
+            auto_lvl = auto_lvl > 0 ? auto_lvl * 0.97 + rms * 0.03 : rms;
+            float want = (float)(3200.0 / auto_lvl);
+            want = want < 0.4f ? 0.4f : want > 3.5f ? 3.5f : want;
+            auto_g += (want - auto_g) * 0.02f;
         }
     }
     if (mz_gain > 0) mix_waiting(out, frames);
@@ -673,7 +706,11 @@ typedef struct {
     int tq_n;
     double drift_max;       // largest gap seen between the timestamps and an even fps (for the log)
     bool drift_logged;
+    bool hw;                // this decoder hands its pictures to the video engine (hwdec)
+    uint8_t* ps_keep;       // the last parameter sets sent (SPS/PPS): a decoder reopened mid-tape needs them
+    uint32_t ps_keep_len;
 } Dec;
+static volatile int dec_hw_now;     // the main decoder is decoding in hardware (for dp_hw_decoding)
 
 static void tq_push(Dec* d, double t) {
     if (d->tq_n == 64) { memmove(d->tq, d->tq + 1, 63 * sizeof(double)); d->tq_n--; }   // outputs went missing
@@ -685,9 +722,21 @@ static void tq_push(Dec* d, double t) {
 static void dec_open(Dec* d) {
     if (d->ctx) return;
     d->ctx = avcodec_alloc_context3(d->codec);
-    d->ctx->thread_count = 0;                           // as many as there are cores
+    d->hw = hwdec_attach(d->ctx);
+#ifdef __SWITCH__
+    // One thread, on its own core (dec_thread pins itself to core 1). FFmpeg's helper threads
+    // would all start on the app's main core (libnx puts new threads there), next to the UI and,
+    // before, the sound - that's what starved it. With NVDEC the CPU barely works anyway.
+    d->ctx->thread_count = 1;
+#else
+    d->ctx->thread_count = d->hw ? 1 : 0;               // software: as many as there are cores
     d->ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
-    if (avcodec_open2(d->ctx, d->codec, NULL) < 0) { avcodec_free_context(&d->ctx); log_printf("video: couldn't open the H.264 decoder"); }
+#endif
+    if (avcodec_open2(d->ctx, d->codec, NULL) < 0) {
+        avcodec_free_context(&d->ctx); log_printf("video: couldn't open the H.264 decoder (%s)", d->hw ? hwdec_name() : "software");
+        if (d->hw) { hwdec_disable("the decoder didn't open with it"); d->hw = false; dec_open(d); return; }
+    }
+    dec_hw_now = d->ctx && d->hw;
 }
 
 // Pictures over 720 lines on the Switch (and any picture once the sound has starved): skip
@@ -695,7 +744,7 @@ static void dec_open(Dec* d) {
 static void dec_lighten_apply(Dec* d) {
     if (!d->ctx) return;
 #ifdef __SWITCH__
-    bool big = d->have_seg && d->seg.h > 720;
+    bool big = d->have_seg && d->seg.h > 720 && !d->hw;    // (NVDEC: the CPU isn't decoding)
 #else
     bool big = false;
 #endif
@@ -725,18 +774,21 @@ static void emit(Dec* d, AVFrame* fr) {
     d->n++;
     dec_count++;
     if (t < d->seg.show || (d->seg.until > 0 && t >= d->seg.until)) return;
+    AVFrame* sw = NULL;                                 // a hardware picture: copied out first (the VIC engine does it)
+    if (hwdec_is_hw(fr)) { if (!(sw = hwdec_download(fr, 0))) return; fr = sw; }
+    float aspect = d->seg.dh ? (float)d->seg.dw / d->seg.dh : (float)fr->width / fr->height;
+    if (fr->sample_aspect_ratio.num > 0 && fr->sample_aspect_ratio.den > 0 && d->seg.dw == d->seg.w && d->seg.dh == d->seg.h)
+        aspect = (float)fr->width * fr->sample_aspect_ratio.num / ((float)fr->height * fr->sample_aspect_ratio.den);
     AVFrame* keep = av_frame_alloc();
     if (fr->format == AV_PIX_FMT_YUV420P || fr->format == AV_PIX_FMT_YUVJ420P) av_frame_ref(keep, fr);
     else {                                              // anything else: convert to 8-bit 4:2:0
         d->sws = sws_getCachedContext(d->sws, fr->width, fr->height, fr->format, fr->width, fr->height,
                                       AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
         keep->format = AV_PIX_FMT_YUV420P; keep->width = fr->width; keep->height = fr->height;
-        if (!d->sws || av_frame_get_buffer(keep, 32) < 0) { av_frame_free(&keep); return; }
+        if (!d->sws || av_frame_get_buffer(keep, 32) < 0) { av_frame_free(&keep); av_frame_free(&sw); return; }
         sws_scale(d->sws, (const uint8_t* const*)fr->data, fr->linesize, 0, fr->height, keep->data, keep->linesize);
     }
-    float aspect = d->seg.dh ? (float)d->seg.dw / d->seg.dh : (float)fr->width / fr->height;
-    if (fr->sample_aspect_ratio.num > 0 && fr->sample_aspect_ratio.den > 0 && d->seg.dw == d->seg.w && d->seg.dh == d->seg.h)
-        aspect = (float)fr->width * fr->sample_aspect_ratio.num / ((float)fr->height * fr->sample_aspect_ratio.den);
+    av_frame_free(&sw);
     for (;;) {                                          // wait for a free slot (the clock frees them)
         SDL_LockMutex(qm);
         if (d->gen != cur_gen || dec_quit) { SDL_UnlockMutex(qm); av_frame_free(&keep); return; }
@@ -779,6 +831,9 @@ static int dec_thread(void* arg) {
     d.gen = -1;
     AVPacket* pkt = av_packet_alloc();
     AVFrame* fr = av_frame_alloc();
+#ifdef __SWITCH__
+    plat_thread_core(1, "decoder");                     // a core of its own (the UI is on 0, the sound on 2)
+#endif
     while (!dec_quit) {
         SDL_LockMutex(qm);
         while (!vq.head && !dec_quit) SDL_CondWaitTimeout(vcond, qm, 50);
@@ -797,7 +852,8 @@ static int dec_thread(void* arg) {
             d.have_seg = true; d.n = 0; d.tq_n = 0; d.drift_max = 0; d.drift_logged = false;
             dec_open(&d);
             dec_lighten_apply(&d);
-            log_printf("video: segment %ux%u (shown as %ux%u) at %.2f fps, from %.0f ms", d.seg.w, d.seg.h, d.seg.dw, d.seg.dh, d.seg.fps, d.seg.show);
+            log_printf("video: segment %ux%u (shown as %ux%u) at %.2f fps, from %.0f ms, %s decoding", d.seg.w, d.seg.h, d.seg.dw, d.seg.dh, d.seg.fps, d.seg.show,
+                       d.hw ? hwdec_name() : "software");
         } else if (p->type == 'R') {
             if (d.ctx) avcodec_flush_buffers(d.ctx);
             d.have_seg = false; d.tq_n = 0;
@@ -819,6 +875,10 @@ static int dec_thread(void* arg) {
                     memset(joined + ps_len + p->len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
                 }
             }
+            if (ps_len) {                               // remembered for a decoder reopened mid-tape
+                uint8_t* k = realloc(d.ps_keep, ps_len);
+                if (k) { d.ps_keep = k; memcpy(k, ps_buf, ps_len); d.ps_keep_len = ps_len; }
+            }
             pkt->data = joined ? joined : p->data;
             pkt->size = (int)(joined ? ps_len + p->len : p->len);
             ps_len = 0;
@@ -827,11 +887,20 @@ static int dec_thread(void* arg) {
             if (rc == AVERROR(EAGAIN)) { receive_all(&d, fr); rc = avcodec_send_packet(d.ctx, pkt); }
             receive_all(&d, fr);
             free(joined);
+            if (d.hw && !hwdec_available()) {           // the hardware decoder gave up: carry on in software
+                avcodec_free_context(&d.ctx);
+                dec_open(&d);
+                dec_lighten_apply(&d);
+                uint8_t* np = d.ps_keep_len ? realloc(ps_buf, d.ps_keep_len) : NULL;
+                if (np) { ps_buf = np; memcpy(ps_buf, d.ps_keep, d.ps_keep_len); ps_len = d.ps_keep_len; }
+                log_printf("video: decoder reopened in software (from the next keyframe)");
+            }
         }
         free(p);
     }
     av_frame_free(&fr);
     av_packet_free(&pkt);
+    free(d.ps_keep);
     if (d.sws) sws_freeContext(d.sws);
     avcodec_free_context(&d.ctx);
     return 0;
@@ -859,16 +928,25 @@ bool dp_init(const DpConfig* c) {
     want.channels = 2;
     want.samples = AUDIO_SAMPLES;
     want.callback = audio_cb;
-    adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
     audio_want = want;
-    if (!adev) { log_printf("audio: couldn't open a device (%s)", SDL_GetError()); return false; }
-    lat_ms = 1000.0 * have.samples / have.freq;
-    SDL_PauseAudioDevice(adev, 0);
+    double own_lat = 0;
+    if (getenv("SPELUNKR_SDL_AUDIO") == NULL && plat_audio_start(audio_cb, AUDIO_OUT_RATE, AUDIO_SAMPLES, &own_lat)) {
+        own_audio = 1;
+        have = want;
+        lat_ms = own_lat;
+    } else {
+        adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+        if (!adev) { log_printf("audio: couldn't open a device (%s)", SDL_GetError()); return false; }
+        lat_ms = 1000.0 * have.samples / have.freq;
+        SDL_PauseAudioDevice(adev, 0);
+    }
     dec_th = SDL_CreateThread(dec_thread, "decoder", NULL);
     jm = SDL_CreateMutex();
     jc = SDL_CreateCond();
     if (jm && jc) job_th = SDL_CreateThread(job_thread, "idxwrite", NULL);
-    log_printf("player: audio %d Hz, %d samples per buffer; decoder %s", have.freq, have.samples, avcodec_find_decoder(AV_CODEC_ID_H264) ? "ready" : "missing");
+    log_printf("player: audio %d Hz, %d samples per buffer (%s, %.0f ms ahead); decoder %s, %s", have.freq, have.samples,
+               own_audio ? "own output" : "SDL", lat_ms, avcodec_find_decoder(AV_CODEC_ID_H264) ? "ready" : "missing",
+               hwdec_available() ? hwdec_name() : "software");
     return true;
 }
 
@@ -891,6 +969,7 @@ void dp_tune(const char* id) {
     SDL_LockMutex(qm);
     for (Session* o = sessions; o; o = o->next) o->quit = 1;    // old tunes stop in the background
     cur_gen++;
+    seg_h_now = 0;
     reset_playback_locked();
     s->gen = cur_gen;
     // One of my channels carries on from where you left it, which moves its timetable each visit:
@@ -927,7 +1006,9 @@ void dp_quit(void) {
     dec_quit = 1;
     SDL_CondSignal(vcond);
     if (dec_th) SDL_WaitThread(dec_th, NULL);
+    hwdec_quit();                                       // (the picture-in-picture closed before this)
     if (adev) SDL_CloseAudioDevice(adev);
+    if (own_audio) plat_audio_stop();
     SDL_LockMutex(qm);
     reset_playback_locked();
     SDL_UnlockMutex(qm);
@@ -963,22 +1044,68 @@ static int shown_gen = -1;
 // and the set's RGB copy took every core, the callback went quiet, and closing the device to
 // reopen it waited for that thread forever (the app froze). So: never reopen it; say so, and
 // make the decoder lighter (dec_lighten), which gives the sound its time back.
+// If it stays quiet (Switch 382fe35: a 1920x1080 tape with the picture-in-picture also decoding,
+// and the sound thread never came back - every tape after that sat at "tuning" because playback
+// only moves in the callback), the player runs the callback itself from dp_update at real time,
+// output thrown away: pictures keep playing, silent, and a notice says to restart for sound.
+// If the device ever calls back again, it takes over again.
+static volatile int audio_dead;
+static uint64_t pump_at;
 static void audio_watchdog(void) {
     static uint32_t last; static uint64_t since, checked, said;
     uint64_t now = SDL_GetTicks64();
-    if (now - checked < 500 || !adev) return;
+    if (now - checked < 500 || (!adev && !own_audio)) return;
     checked = now;
-    if (cb_count != last) { last = cb_count; since = now; return; }
+    if (cb_count != last) {
+        last = cb_count; since = now;
+        if (audio_dead) { audio_dead = 0; log_printf("audio: the sound device is calling back again - sound restored"); }
+        return;
+    }
     if (!since) { since = now; return; }
-    if (now - since < 3000 || now - said < 10000) return;
+    if (now - since >= 3000 && !audio_dead) {
+        audio_dead = 1; pump_at = now;
+        log_printf("audio: the sound device stopped calling back (picture %dx%d) - playing on silently%s", tex_w, tex_h,
+                   own_audio ? " while it restarts" : "; restart the app for sound");
+        SDL_LockMutex(qm);
+        snprintf(notice, sizeof(notice), own_audio ? "The sound dropped out - pictures carry on while it comes back."
+                                                   : "The sound stopped working - pictures carry on. Restart SPELUNKR to get the sound back.");
+        notice_until = now + 15000;
+        SDL_UnlockMutex(qm);
+    }
+    if (now - since < 3000 || now - said < 30000) return;
     said = now;
     log_printf("audio: the sound device hasn't called back for %.1f s (state %d, picture %dx%d) - out of time to play; lightening the decoder",
                (now - since) / 1000.0, (int)state, tex_w, tex_h);
     dec_lighten = 1;
 }
+static void audio_pump(void) {                    // (main thread) stands in for the dead device
+    if (!audio_dead) return;
+    uint64_t now = SDL_GetTicks64();
+    int frames = (int)((now - pump_at) * AUDIO_OUT_RATE / 1000);
+    if (frames <= 0) return;
+    if (frames > AUDIO_OUT_RATE / 2) frames = AUDIO_OUT_RATE / 2;    // (a long frame: don't race ahead)
+    pump_at = now;
+    static int16_t scratch[2048 * 2];
+    pumping = 1;
+    while (frames > 0) {
+        int n = frames < 2048 ? frames : 2048;
+        audio_cb(NULL, (Uint8*)scratch, n * 4);
+        frames -= n;
+    }
+    pumping = 0;
+}
 
 void dp_update(SDL_Renderer* r) {
+    {   // tests: SPELUNKR_TEST_STOP_SOUND=<s> stops the sound device after that long (the dead-device path)
+        static int stop_at = -1; static uint64_t t0;
+        if (stop_at < 0) { const char* e = getenv("SPELUNKR_TEST_STOP_SOUND"); stop_at = e ? atoi(e) : 0; t0 = SDL_GetTicks64(); }
+        if (stop_at > 0 && (adev || own_audio) && SDL_GetTicks64() - t0 > (uint64_t)stop_at * 1000) {
+            if (own_audio) plat_audio_test_stall(6000); else SDL_PauseAudioDevice(adev, 1);
+            stop_at = 0; log_printf("test: sound device stopped");
+        }
+    }
     audio_watchdog();
+    audio_pump();
     reap_sessions(false);
     AVFrame* show = NULL;
     float aspect = tex_aspect;
@@ -1119,6 +1246,9 @@ void dp_update(SDL_Renderer* r) {
 
 DpState dp_state(void) { return state; }
 const char* dp_message(void) { return message; }
+int dp_video_height(void) { return seg_h_now; }
+bool dp_sound_dead(void) { return audio_dead != 0; }
+bool dp_hw_decoding(void) { return dec_hw_now != 0; }
 const char* dp_notice(void) { return SDL_GetTicks64() < notice_until ? notice : NULL; }
 const char* dp_channel(void) { return channel_id; }
 
@@ -1179,6 +1309,8 @@ uint32_t dp_tune_elapsed_ms(void) { return tune_t0 ? (uint32_t)(SDL_GetTicks64()
 
 void  dp_set_volume(float g) { SDL_LockMutex(qm); vol_gain = g < 0 ? 0 : g > 4 ? 4 : g; SDL_UnlockMutex(qm); }
 float dp_volume(void) { return vol_gain; }
+void  dp_set_auto_volume(bool on) { SDL_LockMutex(qm); auto_vol = on; if (!on) { auto_g = 1.0f; auto_lvl = 0; } SDL_UnlockMutex(qm); }
+float dp_auto_gain(void) { return auto_vol ? auto_g : 1.0f; }
 void  dp_set_muted(bool m) { muted = m; }
 bool  dp_muted(void) { return muted; }
 void  dp_set_paused(bool p) { SDL_LockMutex(qm); paused = p; SDL_UnlockMutex(qm); }

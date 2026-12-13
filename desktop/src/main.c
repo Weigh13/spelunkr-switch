@@ -28,17 +28,32 @@
 #include "views.h"
 #include "mine.h"
 #include "link_host.h"
+#include "extras.h"
+#include "pip.h"
 #include "spklink.h"
 #define SPK_LINE SPK_LINK_LINE_MAX
 #define spk_field spk_link_field
 #include "media.h"
 
+#ifndef APP_VERSION
+#define APP_VERSION "1.1.0"
+#endif
 #ifndef BUILD_ID
 #define BUILD_ID "dev"
 #endif
 #ifndef PLATFORM_NAME
 #define PLATFORM_NAME "PC"
 #endif
+// Updates come from the public repo's newest release (Switch: the .nro, checked against GitHub's
+// SHA-256 before it replaces this one; PC: a link to the download page).
+#ifdef __SWITCH__
+#define UPD_REPO  "Weigh13/spelunkr-switch"
+#define UPD_ASSET "spelunkr.nro"
+#else
+#define UPD_REPO  "Weigh13/spelunkr-pc"
+#define UPD_ASSET ""
+#endif
+static char nro_path[600];            // (Switch) where this .nro is, from the Homebrew Menu (argv[0])
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -73,7 +88,12 @@ static struct {
     int   yuv_rgb;      // sets/rooms get an RGB copy of the picture: -1 = if the driver needs it (tested at start), 0 no, 1 yes
     int   chat_mini;    // the chat pop-out shows just the reactions bar (the chat folded away)
     float room_zoom;    // in a room: zoomed in on the TV, 1.0 (the whole room) .. 3.0
-} cfg = { "", "", 1.0f, 1, 0, 0, 1, 0, 0, 0, 1, 1.0f, 2, 1, 1, 1, 1, 0, 0, "", 1, 1, 1, -1, 0, 1.0f };
+    int   auto_vol;     // auto volume: loud and quiet tapes evened out (3DS parity)
+    int   tips_seen;    // the first-run tips were shown
+    int   pip_mode;     // picture-in-picture: 0 off, 1 a mini guide, 2 a second channel
+    char  pip_ch[64];   // ...that channel
+    int   pip_size;     // ...its size: 0 small, 1 medium, 2 large
+} cfg = { "", "", 1.0f, 1, 0, 0, 1, 0, 0, 0, 1, 1.0f, 2, 1, 1, 1, 1, 0, 0, "", 1, 1, 1, -1, 0, 1.0f, 0, 0, 0, "", 0 };
 
 static char pref_dir[600], cfg_path[700];
 
@@ -123,15 +143,20 @@ static void config_load(void) {
         else if (!strcmp(k, "link")) cfg.link = atoi(v) != 0;
         else if (!strncmp(k, "key.", 4) || !strncmp(k, "pad.", 4)) in_load_line(k, v);
         else if (!strcmp(k, "start")) cfg.start_mode = atoi(v);
+        else if (!strcmp(k, "auto_vol")) cfg.auto_vol = atoi(v) != 0;
+        else if (!strcmp(k, "tips_seen")) cfg.tips_seen = atoi(v);
+        else if (!strcmp(k, "pip")) cfg.pip_mode = atoi(v) % 3;
+        else if (!strcmp(k, "pip_ch")) snprintf(cfg.pip_ch, sizeof(cfg.pip_ch), "%s", v);
+        else if (!strcmp(k, "pip_size")) cfg.pip_size = (atoi(v) % 3 + 3) % 3;
     }
     fclose(f);
 }
 static void config_save(void) {
     FILE* f = fopen(cfg_path, "w");
     if (!f) return;
-    fprintf(f, "last=%s\nprev=%s\nvolume=%.2f\ncrt=%d\nfullscreen=%d\nclock24=%d\nhints=%d\nstart=%d\ndim=%d\nreacts=%d\nchat_scale=%.2f\ncontrols=%d\nmuzak=%d\nstatic=%d\nsfx=%d\nautoscroll=%d\ncaptions=%d\nframe=%d\nroom=%s\nera_color=%d\nroom_guide=%d\nyuv_rgb=%d\nlink=%d\nchat_mini=%d\nroom_zoom=%.2f\n",
+    fprintf(f, "last=%s\nprev=%s\nvolume=%.2f\ncrt=%d\nfullscreen=%d\nclock24=%d\nhints=%d\nstart=%d\ndim=%d\nreacts=%d\nchat_scale=%.2f\ncontrols=%d\nmuzak=%d\nstatic=%d\nsfx=%d\nautoscroll=%d\ncaptions=%d\nframe=%d\nroom=%s\nera_color=%d\nroom_guide=%d\nyuv_rgb=%d\nlink=%d\nchat_mini=%d\nroom_zoom=%.2f\nauto_vol=%d\ntips_seen=%d\npip=%d\npip_ch=%s\npip_size=%d\n",
             cfg.last, cfg.prev, cfg.volume, cfg.crt, cfg.fullscreen, cfg.clock24, cfg.hints, cfg.start_mode, cfg.dim, cfg.reacts, cfg.chat_scale, cfg.ctrl_ver,
-            cfg.muzak, cfg.tv_static, cfg.sfx, cfg.autoscroll, cfg.captions, cfg.frame, cfg.room, cfg.era_color, cfg.room_guide, cfg.yuv_rgb, cfg.link, cfg.chat_mini, cfg.room_zoom);
+            cfg.muzak, cfg.tv_static, cfg.sfx, cfg.autoscroll, cfg.captions, cfg.frame, cfg.room, cfg.era_color, cfg.room_guide, cfg.yuv_rgb, cfg.link, cfg.chat_mini, cfg.room_zoom, cfg.auto_vol, cfg.tips_seen, cfg.pip_mode, cfg.pip_ch, cfg.pip_size);
     in_save(f);
     prof_save(f);
     fclose(f);
@@ -563,6 +588,76 @@ static void toast(const char* t, int ch, double at) {
     toast_ch = ch; toast_t = at;
 }
 
+// ---------------------------------------------------------------- bulletins (the 3DS's crawl)
+// News that scrolls across the bottom of the TV one at a time, right to left, behind a red
+// BULLETIN tag: a new channel, a favorite on now, no signal / signal restored, a slow tape,
+// low battery, an update. A message already queued (or on screen) isn't queued twice.
+static bool on_tv_layer;             // (below: drawing onto a set's / room's screen)
+#define CRAWL_N 8
+#define CRAWL_PX_S 170.0f                    // scroll speed
+static struct {
+    char q[CRAWL_N][240]; int n;
+    char cur[240]; float x, w; bool on, placed;
+    uint64_t last;
+    int fav_ch; double fav_t;              // the current one is a favorite: the guide button opens it
+    int q_ch[CRAWL_N]; double q_t[CRAWL_N];
+} crawl = { .fav_ch = -1 };
+static SDL_FRect crawl_hit;
+
+static void crawl_post_ch(const char* t, int ch, double at) {
+    if (crawl.on && !strcmp(crawl.cur, t)) return;
+    for (int i = 0; i < crawl.n; i++) if (!strcmp(crawl.q[i], t)) return;
+    if (crawl.n == CRAWL_N) { memmove(crawl.q, crawl.q + 1, sizeof(crawl.q[0]) * (CRAWL_N - 1)); memmove(crawl.q_ch, crawl.q_ch + 1, sizeof(int) * (CRAWL_N - 1)); memmove(crawl.q_t, crawl.q_t + 1, sizeof(double) * (CRAWL_N - 1)); crawl.n--; }
+    snprintf(crawl.q[crawl.n], sizeof(crawl.q[0]), "%s", t);
+    crawl.q_ch[crawl.n] = ch; crawl.q_t[crawl.n] = at;
+    crawl.n++;
+    log_printf("bulletin: %s", t);
+}
+static void crawl_post(const char* t) { crawl_post_ch(t, -1, 0); }
+
+// Moves the crawl along (paused while `hold`: the banner is up, a menu is open...).
+static void crawl_tick(uint64_t now, bool hold) {
+    float dt = crawl.last ? (now - crawl.last) / 1000.0f : 0; crawl.last = now;
+    if (dt > 0.1f) dt = 0.1f;
+    if (hold) return;
+    if (crawl.on && crawl.placed) {
+        crawl.x -= CRAWL_PX_S * dt;
+        if (crawl.x + crawl.w < 0) { crawl.on = false; crawl.fav_ch = -1; }
+    }
+    if (!crawl.on && crawl.n) {
+        snprintf(crawl.cur, sizeof(crawl.cur), "%s", crawl.q[0]);
+        crawl.fav_ch = crawl.q_ch[0]; crawl.fav_t = crawl.q_t[0];
+        memmove(crawl.q, crawl.q + 1, sizeof(crawl.q[0]) * (CRAWL_N - 1));
+        memmove(crawl.q_ch, crawl.q_ch + 1, sizeof(int) * (CRAWL_N - 1));
+        memmove(crawl.q_t, crawl.q_t + 1, sizeof(double) * (CRAWL_N - 1));
+        crawl.n--;
+        crawl.w = ui_text_width(FONT_UI_BOLD, 27, crawl.cur);
+        crawl.placed = false;                            // (placed at the right edge when first drawn)
+        crawl.on = true;
+    }
+}
+static bool crawl_showing(void) { return crawl.on; }
+static bool fav_heads_up(void) { return crawl.on && crawl.fav_ch >= 0; }   // a favorite's bulletin is crossing
+static float crawl_y_at = UI_H - 126.0f;     // just above the controls bar; above the banner while it's up
+#define CRAWL_Y crawl_y_at
+#define CRAWL_H 52.0f
+static void draw_crawl(float right) {
+    crawl_hit.w = 0;
+    if (!crawl.on) return;
+    const float TAG = 176;                               // (edge to edge: Switch 12-11, it looked thin)
+    float x0 = 0, w = right, y = CRAWL_Y;
+    if (!crawl.placed) { crawl.x = w - TAG; crawl.placed = true; }   // starts just off the band's right edge
+    ui_rect(x0, y, w, CRAWL_H, rgba(C_INK, 235));
+    ui_rect(x0, y, w, 3, rgba(C_RED, 255));
+    ui_rect(x0, y + CRAWL_H - 2, w, 2, rgba(0xFFFFFF, 30));
+    ui_rect(x0, y, TAG, CRAWL_H, rgba(C_RED, 255));
+    ui_text(FONT_MONO, 24, x0 + TAG / 2, y + 13, rgba(0xFFFFFF, 255), ALIGN_CENTER, "BULLETIN");
+    ui_clip(x0 + TAG + 4, y, w - TAG - 4, CRAWL_H);
+    ui_text(FONT_UI_BOLD, 27, x0 + TAG + 16 + crawl.x, y + 10, rgba(0xFFFFFF, 255), ALIGN_LEFT, crawl.cur);
+    ui_unclip();
+    if (!on_tv_layer) crawl_hit = (SDL_FRect){ x0, y, w, CRAWL_H };
+}
+
 static void toggle_favorite(const char* title) {
     if (!title || !title[0]) { toast("Nothing to star right now", -1, 0); return; }
     char show[120]; fav_show_of(title, show, sizeof(show));
@@ -593,8 +688,8 @@ static void check_favorite_starts(void) {
         seen[nseen++ % 32] = e->start_ms + c; if (nseen > 32) nseen = 32;
         char d[8]; snprintf(d, sizeof(d), "%s", G->ch[c].dial);
         char msg[200];
-        snprintf(msg, sizeof(msg), "\xE2\x98\x85 %s is on CH %s %s  \xC2\xB7  %s to see it", e->title, d, G->ch[c].name, in_label(A_GUIDE));
-        toast(msg, c, e->start_ms + 1);
+        snprintf(msg, sizeof(msg), "FAVORITE ON NOW: \xE2\x98\x85 %s on CH %s %s  \xC2\xB7  %s to see it", e->title, d, G->ch[c].name, in_label(A_GUIDE));
+        crawl_post_ch(msg, c, e->start_ms + 1);
         log_printf("favorites: %s on %s", e->title, G->ch[c].id);
         break;
     }
@@ -1548,6 +1643,129 @@ static void room_draw_zoomed(int vw, const SDL_Rect* crop, const ViewState* vs, 
     view_set_camera(0, 0, 1);
 }
 
+// ---- the picture-in-picture corner (Menu > CHANNELS > Picture-in-picture)
+static SDL_Texture* pip_tex; static float pip_asp = 4.0f / 3; static int pip_st;
+static SDL_FRect pip_hit;
+static uint64_t pip_pend_at;          // (pip_step, below: a new corner channel waiting to tune)
+static int pip_browse;                // the mini guide: rows moved from this channel with the right stick (0 = on it)
+static uint64_t pip_browse_at;        // ...when last moved (it drifts back after a few seconds)
+static uint64_t pip_hint_until;       // the corner's footer shows its controls until then
+static const float PIP_VW[3] = { 288, 352, 432 };   // second channel: width (16:9 window) by size
+static const float PIP_GW[3] = { 330, 390, 440 };   // mini guide: width
+static const float PIP_GRH[3] = { 31, 35, 40 };     // mini guide: row height
+static void pip_hint(void) { pip_hint_until = SDL_GetTicks64() + 4000; }
+static void draw_pip_corner(void) {
+    pip_hit.w = 0;
+    if (!cfg.pip_mode) return;
+    // The very top-right corner (beside the chat when it's open), right up against the edges.
+    float right = chat_ui.open ? CHAT_X - 8 : UI_W - 6;
+    const float TOP = 6;
+    int sz = cfg.pip_size < 0 || cfg.pip_size > 2 ? 0 : cfg.pip_size;
+    bool hint = SDL_GetTicks64() < pip_hint_until;
+    if (cfg.pip_mode == 2) {
+        // A small set: a dark bezel with rounded corners around the picture, the channel's own
+        // colour tab and what's on underneath (kept there while you change it - that's what you
+        // want to see then), a soft shadow.
+        const float W = PIP_VW[sz], H = W * 9 / 16, P = 4, FH = 30;
+        float cw = W + 2 * P, chh = P + H + FH, cx = right - cw, cy = TOP;
+        float x = cx + P, y = cy + P;
+        ui_round_rect(cx + 1, cy + 7, cw, chh, 12, rgba(0, 60));
+        ui_round_rect(cx, cy + 3, cw, chh, 11, rgba(0, 80));
+        ui_round_rect_grad(cx, cy, cw, chh, 10, rgba(C_INK, 250), rgba(C_INDIGO, 248));
+        ui_rect(x, y, W, H, rgba(0, 255));
+        bool pend = pip_pend_at != 0;
+        if (pip_tex && !pend) {
+            float dw = W, dh = W / pip_asp;
+            if (dh > H) { dh = H; dw = H * pip_asp; }
+            SDL_FRect d = { x + (W - dw) / 2, y + (H - dh) / 2, dw, dh };
+            SDL_RenderCopyF(ren, pip_tex, NULL, &d);
+            if (pip_paused()) {
+                ui_rect(x, y, W, H, rgba(0, 120));
+                ui_text(FONT_VCR, 24, x + W / 2, y + H / 2 - 22, rgba(0xEAFFEA, 235), ALIGN_CENTER, "PAUSED");
+                ui_text_fit(FONT_UI, 12, x + 8, y + H / 2 + 10, rgba(0xDDDDDD, 230), ALIGN_LEFT, W - 16, "a big picture on the main screen needs the console");
+            }
+        } else if (pip_paused() && !pend) {
+            ui_rect(x, y, W, H, rgba(0x101018, 255));
+            ui_text(FONT_VCR, 24, x + W / 2, y + H / 2 - 22, rgba(0xEAFFEA, 235), ALIGN_CENTER, "PAUSED");
+            ui_text_fit(FONT_UI, 12, x + 8, y + H / 2 + 10, rgba(0xDDDDDD, 230), ALIGN_LEFT, W - 16, "a big picture on the main screen needs the console");
+        } else {
+            ui_snow(x, y, W, H, 200);
+            ui_text(FONT_VCR, sz ? 28 : 22, x + W / 2, y + H / 2 - (sz ? 20 : 16), rgba(0xEAFFEA, 230), ALIGN_CENTER, pip_st == 2 ? "NO PICTURE" : "TUNING...");
+            if (pip_st == 2) ui_text_fit(FONT_UI, 12, x + 8, y + H / 2 + 18, rgba(0xDDDDDD, 220), ALIGN_LEFT, W - 16, "too big a tape for a second picture here");
+            else {                                                // (which channel it's tuning, under the word)
+                int ti = guide_find_channel(Gall, cfg.pip_ch);
+                if (ti >= 0) {
+                    const char* nm = Gall->ch[ti].name;
+                    float tw = ui_text_width(FONT_UI_BOLD, sz ? 15 : 13, nm) + 18;
+                    if (tw > W - 16) tw = W - 16;
+                    ui_round_rect(x + (W - tw) / 2, y + H / 2 + 8, tw, sz ? 24 : 21, 10, rgba(0, 170));
+                    ui_text_fit(FONT_UI_BOLD, sz ? 15 : 13, x + W / 2, y + H / 2 + 10, rgba(C_TEXT, 255), ALIGN_CENTER, tw - 14, nm);
+                }
+            }
+        }
+        ui_round_outline(cx, cy, cw, chh, 10, 1, rgba(0xFFFFFF, 40));
+        // Footer: the channel's tab and the program (its name while changing, until the title's known)
+        int gi = guide_find_channel(Gall, cfg.pip_ch);
+        if (gi >= 0) {
+            const GuideChannel* c = &Gall->ch[gi];
+            Rgba col = ui_parse_color(c->color, C_ROW);
+            float fy = y + H;
+            ui_round_rect(x, fy + 5, 36, FH - 10, 5, col);
+            ui_text(FONT_VCR, 17, x + 18, fy + 6, ui_text_on(col), ALIGN_CENTER, dtag(c->dial));
+            const char* what = !pend && pip_title()[0] ? pip_title() : c->name;
+            ui_text_fit(FONT_UI_BOLD, 13, x + 44, fy + 7, rgba(C_TEXT, 255), ALIGN_LEFT, W - 46, what);
+        }
+        if (hint && !pend) {                                      // (just used: swapping is one button away)
+            char sw[40]; snprintf(sw, sizeof(sw), "%s swap", in_label(A_LAST));
+            float tw = ui_text_width(FONT_UI_BOLD, 12, sw) + 14;
+            ui_round_rect(x + W - tw - 6, y + 6, tw, 20, 10, rgba(0, 175));
+            ui_text(FONT_UI_BOLD, 12, x + W - tw / 2 - 6, y + 9, rgba(C_GOLD, 245), ALIGN_CENTER, sw);
+        }
+        pip_hit = (SDL_FRect){ cx, cy, cw, chh };
+        return;
+    }
+    // A mini guide: this channel and its neighbours, what's on now (follows the channel you're on)
+    if (!G->nch) return;
+    const float W = PIP_GW[sz], RH = PIP_GRH[sz]; const int N = G->nch < 5 ? G->nch : 5;
+    float x = right - W, y = TOP, H = 34 + N * RH + 8 + (hint ? 24 : 0);
+    ui_round_rect(x + 5, y + 8, W, H, 14, rgba(0, 120));
+    ui_round_rect_grad(x, y, W, H, 14, rgba(C_INK, 232), rgba(C_INDIGO, 228));
+    ui_round_outline(x, y, W, H, 14, 1, rgba(0xFFFFFF, 30));
+    char clk[24]; fmt_clock(clk, sizeof(clk), (double)unix_ms(), true);
+    ui_text(FONT_MONO, 14, x + 16, y + 10, rgba(C_GOLD, 255), ALIGN_LEFT, "ON NOW");
+    ui_text(FONT_MONO, 14, x + W - 16, y + 10, rgba(C_DIM, 255), ALIGN_RIGHT, clk);
+    int ci = guide_find_channel(G, cfg.last);
+    if (ci < 0) ci = 0;
+    if (pip_browse && SDL_GetTicks64() - pip_browse_at > 5000) pip_browse = 0;   // (left alone: back to this channel)
+    int sel = ((ci + pip_browse) % G->nch + G->nch) % G->nch;   // the highlighted row, centred
+    double now = guide_now_ms();
+    float tw = sz == 0 ? 12 : sz == 1 ? 13 : 15, ts = sz == 2 ? 12 : 11, tag = sz == 0 ? 38 : 46;
+    for (int k = 0; k < N; k++) {
+        int i = ((sel + k - N / 2) % G->nch + G->nch) % G->nch;
+        const GuideChannel* c = &G->ch[i];
+        float ry = y + 34 + k * RH;
+        bool me = i == ci, hl = i == sel;
+        if (hl) ui_round_rect(x + 8, ry, W - 16, RH - 4, 8, rgba(C_ROW, 255));
+        if (hl && pip_browse) ui_round_outline(x + 8, ry, W - 16, RH - 4, 8, 2, rgba(C_GOLD, 230));
+        Rgba col = ui_parse_color(c->color, C_ROW);
+        ui_round_rect(x + 14, ry + 4, tag, RH - 12, 6, col);
+        ui_text(FONT_VCR, RH > 34 ? 22 : 18, x + 14 + tag / 2, ry + (RH > 34 ? 6 : 5), ui_text_on(col), ALIGN_CENTER, dtag(c->dial));
+        const GuideEntry* e = guide_entry_at(G, i, now);
+        char t[200]; snprintf(t, sizeof(t), "%s%s", me && pip_browse ? "\xE2\x96\xB6 " : "", e ? e->title : c->name);
+        float tx = x + 22 + tag;
+        ui_text_fit(FONT_UI_BOLD, (int)tw, tx, ry + 2, rgba(C_TEXT, hl || me ? 255 : 215), ALIGN_LEFT, W - (tx - x) - 34, t);
+        ui_text_fit(FONT_UI, (int)ts, tx, ry + RH * 0.5f + 1, rgba(C_DIM, 230), ALIGN_LEFT, W - (tx - x) - 34, c->name);
+        if (c->watching > 0) { char v[16]; snprintf(v, sizeof(v), "%d", c->watching); ui_text(FONT_MONO, 12, x + W - 18, ry + RH / 2 - 8, rgba(C_DIM, 230), ALIGN_RIGHT, v); }
+    }
+    if (hint) {
+        char sw[120];
+        if (pip_browse) snprintf(sw, sizeof(sw), "%s watch it  \xC2\xB7  %s \xE2\x97\x80\xE2\x96\xB6 mode", in_label(A_LAST), in_pad_mode() ? "R" : "Shift");
+        else snprintf(sw, sizeof(sw), "%s \xE2\x96\xB2\xE2\x96\xBC browse  \xE2\x97\x80\xE2\x96\xB6 mode", in_pad_mode() ? "R" : "Shift");
+        ui_text_fit(FONT_UI, 13, x + W / 2, y + H - 28, rgba(C_GOLD, 235), ALIGN_CENTER, W - 16, sw);
+    }
+    pip_hit = (SDL_FRect){ x, y, W, H };
+}
+
 static void draw_frame(void) {
     uint64_t now = SDL_GetTicks64();
     SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
@@ -1628,15 +1846,18 @@ static void draw_frame(void) {
         // The banner and captions go on the TV too: drawn full size into ovl_tex, then shrunk
         // into the bottom of the screen (a 4:3 screen: three quarters size).
         bool caps = cfg.captions && p && !is_break(p) && playing;
-        if ((b_alpha > 0 || caps) && !ovl_tex) ovl_tex = SDL_CreateTexture(ren, ui_target_format(), SDL_TEXTUREACCESS_TARGET, UI_W, UI_H);
-        if ((b_alpha > 0 || caps) && ovl_tex) {
+        bool cr = crawl_showing() && !menu_is_open();
+        crawl_y_at = b_alpha > 0 ? UI_H - 92 - 118 - 64.0f : UI_H - 126.0f;
+        if ((b_alpha > 0 || caps || cr) && !ovl_tex) ovl_tex = SDL_CreateTexture(ren, ui_target_format(), SDL_TEXTUREACCESS_TARGET, UI_W, UI_H);
+        if ((b_alpha > 0 || caps || cr) && ovl_tex) {
             SDL_SetRenderTarget(ren, ovl_tex);
             SDL_SetTextureBlendMode(ovl_tex, SDL_BLENDMODE_BLEND);
             SDL_SetRenderDrawColor(ren, 0, 0, 0, 0);
             SDL_RenderClear(ren);
             on_tv_layer = true;
             draw_lower_third(p, &c, b_alpha);
-            draw_captions(b_alpha > 0 ? UI_H - 92 - 118 - 14 : UI_H - 60);
+            draw_captions(cr ? CRAWL_Y - 8 : b_alpha > 0 ? UI_H - 92 - 118 - 14 : UI_H - 60);
+            if (cr) draw_crawl(UI_W);
             on_tv_layer = false;
             live_hit[0].w = 0;                                      // (the GO LIVE chip isn't where it was drawn)
             SDL_SetRenderTarget(ren, tv_tex);
@@ -1671,8 +1892,12 @@ static void draw_frame(void) {
     }
     if (!room && !set && !menu_is_open()) {
         draw_lower_third(p, &c, b_alpha);
-        draw_captions(b_alpha > 0 ? UI_H - 92 - 118 - 14 : UI_H - 96);   // (above the banner while it's up)
+        bool cr = crawl_showing();
+        crawl_y_at = b_alpha > 0 ? UI_H - 92 - 118 - 64.0f : UI_H - 126.0f;
+        draw_captions(cr ? CRAWL_Y - 8 : b_alpha > 0 ? UI_H - 92 - 118 - 14 : UI_H - 96);   // (above the banner / the crawl)
+        if (cr) draw_crawl(chat_ui.open ? CHAT_X - 8 : UI_W);
     }
+    crawl_tick(now, menu_is_open() || gui.open);
     static bool was_book;
     if (was_book && !book) play_sfx(SFX_BOOK);                // put it down
     was_book = book;
@@ -1683,7 +1908,7 @@ static void draw_frame(void) {
     if (toast_until > now && !menu_is_open()) draw_bulletin(toast_text);
     else if (n) draw_bulletin(n);
     else if (st == DP_ERROR && dp_message()[0]) draw_bulletin(dp_message());
-    else if (st == DP_BUFFERING && p && dp_tune_elapsed_ms() > 20000) draw_bulletin("This tape is taking a while to load...");
+    if (!menu_is_open() && !wm.open) draw_pip_corner(); else pip_hit.w = 0;
     draw_chat();
     float h_alpha = hints_until > now ? 1.0f : (now - hints_until < 500 ? 1.0f - (now - hints_until) / 500.0f : 0);
     if (wm.open && !menu_is_open()) draw_watch_menu();
@@ -1985,8 +2210,9 @@ static void book_click(float x, float y) {
 // playing behind it. Cards: 2 about, 3 controls editor, 4 favorite shows.
 
 enum { M_LOOK, M_VIEW, M_ROOM, M_ZOOM, M_ERA, M_RGUIDE, M_DIM, M_FULL, M_CLOCK, M_HINTS, M_REACTS, M_SCROLL,           // PICTURE
-       M_VOL, M_MUTE, M_SYNC, M_MUZAK, M_STATIC, M_SFX, M_CAPS,                 // SOUND
+       M_VOL, M_MUTE, M_SYNC, M_AUTOVOL, M_MUZAK, M_STATIC, M_SFX, M_CAPS,      // SOUND
        M_SLEEP, M_START, M_PROFILES, M_MINE, M_LINK, M_FAVS, M_HELP, M_LOGS, M_SCENES, M_ABOUT, M_QUIT,   // APP (rows up to M_START have < > values)
+       M_LOCK, M_UPDATES, M_STATS, M_TIPS, M_PIP, M_PIPSIZE,
        M_N };
 // Five pages, seven rows at most (Switch de2172a: three crowded pages had text running into
 // itself). Kids' profiles need the PIN for CHANNELS and APP (pages >= PG_LOCKED).
@@ -1997,18 +2223,18 @@ static const char* PAGE_NAMES[NPAGES] = { "PICTURE", "SOUND", "SCREEN", "CHANNEL
 // No windows and no file browser on the Switch: Fullscreen and Open logs are hidden.
 static const int PAGES[NPAGES][14] = {
     { M_VIEW, M_ROOM, M_ZOOM, M_LOOK, M_ERA, M_DIM, -1 },
-    { M_VOL, M_MUTE, M_SYNC, M_MUZAK, M_STATIC, M_SFX, -1 },
+    { M_VOL, M_MUTE, M_SYNC, M_AUTOVOL, M_MUZAK, M_STATIC, M_SFX, -1 },
     { M_CAPS, M_CLOCK, M_HINTS, M_REACTS, M_SCROLL, M_RGUIDE, -1 },
-    { M_PROFILES, M_MINE, M_FAVS, M_START, M_SLEEP, -1 },
-    { M_LINK, M_HELP, M_ABOUT, M_QUIT, -1 },
+    { M_PROFILES, M_MINE, M_FAVS, M_START, M_SLEEP, M_PIP, M_PIPSIZE, M_LOCK, -1 },
+    { M_LINK, M_HELP, M_UPDATES, M_STATS, M_TIPS, M_ABOUT, M_QUIT, -1 },
 };
 #else
 static const int PAGES[NPAGES][14] = {
     { M_VIEW, M_ROOM, M_ZOOM, M_LOOK, M_ERA, M_DIM, M_FULL, -1 },
-    { M_VOL, M_MUTE, M_SYNC, M_MUZAK, M_STATIC, M_SFX, -1 },
-    { M_CAPS, M_CLOCK, M_HINTS, M_REACTS, M_SCROLL, M_RGUIDE, -1 },
-    { M_PROFILES, M_MINE, M_FAVS, M_START, M_SLEEP, -1 },
-    { M_LINK, M_HELP, M_LOGS, M_SCENES, M_ABOUT, M_QUIT, -1 },
+    { M_VOL, M_MUTE, M_SYNC, M_AUTOVOL, M_MUZAK, M_STATIC, M_SFX, -1 },
+    { M_CAPS, M_CLOCK, M_HINTS, M_REACTS, M_SCROLL, M_RGUIDE, M_SCENES, -1 },
+    { M_PROFILES, M_MINE, M_FAVS, M_START, M_SLEEP, M_PIP, M_PIPSIZE, M_LOCK, -1 },
+    { M_LINK, M_HELP, M_UPDATES, M_STATS, M_TIPS, M_ABOUT, M_QUIT, -1 },
 };
 #endif
 static const int SLEEP_MIN[] = { 0, 15, 30, 45, 60, 90, 120 };
@@ -2017,7 +2243,7 @@ static const int SLEEP_MIN[] = { 0, 15, 30, 45, 60, 90, 120 };
 static struct {
     bool open;
     int  page, row;
-    int  card;          // 0 none, 2 about, 3 controls, 4 favorites, 5 profiles (6 one profile, 7 its channels, 8 PIN, 9 name), 10 my channels
+    int  card;          // 0 none, 2 about, 12 stats, 13 tips, 14 updates, 3 controls, 4 favorites, 5 profiles (6 one profile, 7 its channels, 8 PIN, 9 name), 10 my channels
     uint64_t opened_at;
     int  ed_row, ed_col, ed_capture;   // controls editor: row (A_N = reset), column 0 key / 1 button, capturing 1 key / 2 button
     uint64_t ed_capture_at;
@@ -2071,6 +2297,104 @@ static void open_folder(const char* dir, const char* what) {
 }
 static void open_logs_folder(void) { open_folder(logs_dir, "logs"); }
 
+// ---- lock the controls (3DS parity: L+R+Y). Everything is ignored but the unlock combo.
+static bool controls_locked;
+static void lock_controls(bool on) {
+    controls_locked = on;
+    held.on = false;
+    menu.open = false;
+    toast(on ? (in_pad_mode() ? "Controls locked - hold L + R and press Y to unlock" : "Controls locked - Ctrl+Alt+L to unlock (or L + R + Y)")
+             : "Controls unlocked", -1, 0);
+    log_printf("controls: %s", on ? "locked" : "unlocked");
+}
+
+// ---- picture-in-picture (pip.c): a mini guide or a second channel in a corner
+static void pip_set_mode(int m) {
+    cfg.pip_mode = m;
+    if (m == 2) {
+        if (!cfg.pip_ch[0] || !strcmp(cfg.pip_ch, cfg.last)) snprintf(cfg.pip_ch, sizeof(cfg.pip_ch), "%s", cfg.prev[0] && strcmp(cfg.prev, cfg.last) ? cfg.prev : "");
+        if (!cfg.pip_ch[0]) {                                     // (no previous channel: the next one along)
+            SDL_LockMutex(chan_lock);
+            int i = chan_index(cfg.last);
+            if (nchans > 1) snprintf(cfg.pip_ch, sizeof(cfg.pip_ch), "%s", chans[(i + 1) % nchans].id);
+            SDL_UnlockMutex(chan_lock);
+        }
+        pip_tune(cfg.pip_ch);
+    } else pip_tune("");
+    config_save();
+    log_printf("pip: mode %d%s%s", m, m == 2 ? " " : "", m == 2 ? cfg.pip_ch : "");
+}
+static void pip_show_channel(const char* id) {
+    snprintf(cfg.pip_ch, sizeof(cfg.pip_ch), "%s", id);
+    cfg.pip_mode = 2;
+    pip_tune(cfg.pip_ch);
+    config_save();
+    log_printf("pip: showing %s", id);
+}
+// The corner's channel up / down while watching (right stick up / down, Shift+Up / Down, the
+// wheel over it): the name changes at once, the tune follows when you stop (like the main dial).
+static uint64_t pip_pend_at;
+static void pip_step(int dir) {
+    if (cfg.pip_mode != 2 || !G->nch) return;
+    int i = guide_find_channel(G, cfg.pip_ch);
+    for (int k = 0; k < G->nch; k++) {
+        i = i < 0 ? 0 : (i + (dir > 0 ? 1 : -1) + G->nch) % G->nch;   // (up = the next channel, like the D-pad)
+        if (strcmp(G->ch[i].id, cfg.last)) break;                     // (skip the one on the big screen)
+    }
+    snprintf(cfg.pip_ch, sizeof(cfg.pip_ch), "%s", G->ch[i].id);
+    pip_pend_at = SDL_GetTicks64() + 550;
+    pip_hint();
+    click();
+}
+// Off -> second channel -> mini guide -> off (right stick left / right, Shift+Left / Right).
+static void pip_cycle(int dir) {
+    static const int ORD[3] = { 0, 2, 1 };
+    int p = cfg.pip_mode == 2 ? 1 : cfg.pip_mode == 1 ? 2 : 0;
+    p = (p + (dir > 0 ? 1 : 2)) % 3;
+    pip_browse = 0;
+    pip_set_mode(ORD[p]);
+    pip_hint();
+    click();
+    toast(ORD[p] == 2 ? "Picture-in-picture: second channel" : ORD[p] == 1 ? "Picture-in-picture: mini guide" : "Picture-in-picture: off", -1, 0);
+}
+// The mini guide: move the highlight (right stick up / down); the last-channel button then watches it.
+static void pip_browse_step(int dir) {
+    if (cfg.pip_mode != 1 || !G->nch) return;
+    pip_browse += dir;
+    if (pip_browse > G->nch / 2) pip_browse -= G->nch; else if (pip_browse < -(G->nch / 2)) pip_browse += G->nch;
+    pip_browse_at = SDL_GetTicks64();
+    pip_hint();
+    click();
+}
+static bool pip_browse_watch(void) {                              // true if it tuned the highlighted channel
+    if (cfg.pip_mode != 1 || !pip_browse || !G->nch) return false;
+    int ci = guide_find_channel(G, cfg.last); if (ci < 0) ci = 0;
+    int i = ((ci + pip_browse) % G->nch + G->nch) % G->nch;
+    pip_browse = 0;
+    char id[64]; snprintf(id, sizeof(id), "%s", G->ch[i].id);
+    tune(id);
+    log_printf("pip: watching %s from the mini guide", id);
+    return true;
+}
+static void pip_pending_tick(uint64_t now) {
+    if (!pip_pend_at || now < pip_pend_at) return;
+    pip_pend_at = 0;
+    pip_tune(cfg.pip_ch);
+    config_save();
+    log_printf("pip: showing %s (changed while watching)", cfg.pip_ch);
+}
+static void pip_swap(void) {                                      // the corner's channel goes big, this one to the corner
+    if (cfg.pip_mode != 2 || !cfg.pip_ch[0]) return;
+    char big[64], small[64];
+    snprintf(big, sizeof(big), "%s", cfg.pip_ch);
+    snprintf(small, sizeof(small), "%s", cfg.last);
+    snprintf(cfg.pip_ch, sizeof(cfg.pip_ch), "%s", small);
+    pip_tune(small);
+    tune(big);
+    config_save();
+    log_printf("pip: swapped (%s big, %s in the corner)", big, small);
+}
+
 // Change item `it` by dir (-1, +1); `activate` is Enter / A / a click.
 static void menu_change(int it, int dir, bool activate) {
     uint64_t now = SDL_GetTicks64();
@@ -2121,11 +2445,18 @@ static void menu_change(int it, int dir, bool activate) {
     case M_LOGS: if (activate) open_logs_folder(); return;
     case M_ABOUT: if (activate) menu.card = 2; return;
     case M_QUIT: if (activate) quit_requested = true; return;
+    case M_AUTOVOL: cfg.auto_vol = !cfg.auto_vol; dp_set_auto_volume(cfg.auto_vol != 0); break;
+    case M_LOCK: if (activate) lock_controls(true); return;
+    case M_UPDATES: if (activate) { menu.card = 14; if (upd_state(NULL, 0) != 2) upd_check(UPD_REPO, APP_VERSION, UPD_ASSET); } return;
+    case M_STATS: if (activate) menu.card = 12; return;
+    case M_TIPS: if (activate) menu.card = 13; return;
+    case M_PIP: pip_set_mode((cfg.pip_mode + 3 + dir) % 3); return;
+    case M_PIPSIZE: cfg.pip_size = (cfg.pip_size + 3 + dir) % 3; config_save(); return;
     default: return;
     }
     config_save();
     static const char* NAMES[M_N] = { "look", "tv", "room", "zoom", "period color", "room guide", "dimmer", "fullscreen", "clock", "controls bar", "reactions", "guide auto-scroll",
-                                      "volume", "mute", "sync", "waiting music", "static", "sound effects", "captions",
+                                      "volume", "mute", "sync", "auto volume", "waiting music", "static", "sound effects", "captions",
                                       "sleep timer", "start with", "", "", "", "", "", "", "", "", "" };
     if (it == M_SYNC) log_printf("sync: picture %+d ms for %s", cfg.av_offset, sync_key[0] ? sync_key : "this break (not saved)");
     else log_printf("menu: %s changed", NAMES[it]);
@@ -2634,9 +2965,18 @@ static SDL_FRect my_hit[12]; static int my_hit_row[12];
 static SDL_FRect ln_hit[2];                                      // card 11's rows   // card 10's rows, as last drawn
 
 // ---- "What you're watching" (right stick / B while watching)
-static SDL_FRect wm_hit[4], wm_arrow[2];
+static SDL_FRect wm_hit[5], wm_arrow[2];
 static void wm_open(void) { wm.open = true; wm.guide = wm.gkeep = false; wm.row = 0; click(); }
-static int wm_rows(void) { return wm.guide && !wm.gkeep ? 3 : 4; }
+// The rows shown: 0 keep, 1 favorite the show, 2 favorite the channel, 3 hide it, 4 show it in
+// the picture-in-picture corner (from the guide). Returns how many.
+static int wm_ids(int* ids) {
+    int n = 0;
+    if (!(wm.guide && !wm.gkeep)) ids[n++] = 0;                // (no "keep" for my own channels' programs)
+    ids[n++] = 1; ids[n++] = 2; ids[n++] = 3;
+    if (wm.guide) ids[n++] = 4;
+    return n;
+}
+static int wm_rows(void) { int ids[5]; return wm_ids(ids); }
 // In the guide: the highlighted program's menu - keep it in one of my channels (looked up in
 // the background: the guide only knows titles), favorite the show or the channel, or hide it.
 static void wm_open_guide(void) {
@@ -2735,7 +3075,15 @@ static void wm_do(int r) {
     const char* cid = wm.guide ? wm.ch : cfg.last;
     click();
     wm.open = false;
-    if (wm.guide && !wm.gkeep) r++;                  // (no "keep" for my own channels' programs)
+    { int ids[5], n = wm_ids(ids); r = r >= 0 && r < n ? ids[r] : -1; }
+    if (r == 4 && cid[0]) {                           // the picture-in-picture corner
+        char id[64]; snprintf(id, sizeof(id), "%s", cid);
+        pip_show_channel(id);
+        gui.open = false;
+        char t[160]; snprintf(t, sizeof(t), "%s in the corner - %s swaps it with this one", chlabel(c.dial, c.name), in_label(A_LAST));
+        toast(t, -1, 0);
+        return;
+    }
     if (r == 0) { wm_keep(); return; }
     r--;
     if (r == 0) {
@@ -2784,9 +3132,9 @@ static void draw_watch_menu(void) {
     snprintf(l0, sizeof(l0), title[0] ? (fs ? "Unfavorite this show" : "Favorite this show") : "Favorite this show (not during a break)");
     snprintf(l1, sizeof(l1), fc ? "Unfavorite this channel" : "Favorite this channel");
     snprintf(l2, sizeof(l2), "Hide this channel");
-    const char* L[4] = { lk, l0, l1, l2 };
-    int nr = wm_rows(), off = 4 - nr;               // (no "keep" row for my own channels' programs)
-    float w = 580, h = 356 - off * 56, x = (UI_W - w) / 2, y = (UI_H - h) / 2;
+    const char* L[5] = { lk, l0, l1, l2, "Show in the picture-in-picture corner" };
+    int ids[5], nr = wm_ids(ids);
+    float w = 580, h = 132 + nr * 56, x = (UI_W - w) / 2, y = (UI_H - h) / 2;
     ui_rect(0, 0, UI_W, UI_H, rgba(0x05060F, 110));
     ui_round_rect(x + 6, y + 12, w, h, 20, rgba(0, 110));
     ui_round_rect_grad(x, y, w, h, 20, rgba(C_INK, MENU_A), rgba(C_INDIGO, MENU_A - 6));
@@ -2794,16 +3142,17 @@ static void draw_watch_menu(void) {
     ui_text(FONT_MONO, 14, x + 30, y + 22, rgba(C_DIM, 255), ALIGN_LEFT, wm.guide ? "IN THE GUIDE" : "WHAT YOU'RE WATCHING");
     char sub[200]; snprintf(sub, sizeof(sub), "%s%s%s", chlabel(c.dial, c.name), show[0] ? " \xC2\xB7 " : "", show);
     ui_text_fit(FONT_UI_BOLD, 18, x + 30, y + 44, rgba(C_TEXT, 255), ALIGN_LEFT, w - 60, sub);
-    for (int i = 0; i < 4; i++) wm_hit[i].w = 0;
+    for (int i = 0; i < 5; i++) wm_hit[i].w = 0;
     wm_arrow[0].w = wm_arrow[1].w = 0;
-    for (int r = off; r < 4; r++) {
-        float ry = y + 90 + (r - off) * 56;
-        bool sel = r - off == wm.row;
+    for (int ri = 0; ri < nr; ri++) {
+        int r = ids[ri];
+        float ry = y + 90 + ri * 56;
+        bool sel = ri == wm.row;
         ui_round_rect(x + 20, ry, w - 40, 48, 12, sel ? rgba(C_GOLD, 255) : rgba(0xFFFFFF, 16));
-        const char* icon = r == 3 ? "\xE2\x8A\x98" : r == 0 ? (here >= 0 ? "\xE2\x80\x93" : "+") : "\xE2\x98\x85";
+        const char* icon = r == 3 ? "\xE2\x8A\x98" : r == 0 ? (here >= 0 ? "\xE2\x80\x93" : "+") : r == 4 ? "\xE2\x96\xA3" : "\xE2\x98\x85";
         ui_text(FONT_UI_BOLD, 20, x + 46, ry + 11, sel ? rgba(C_INK, 255) : rgba(r == 3 ? 0xFF8A65 : C_GOLD, 255), ALIGN_CENTER, icon);
         ui_text(FONT_UI_BOLD, 19, x + 70, ry + 12, sel ? rgba(C_INK, 255) : rgba(C_TEXT, 235), ALIGN_LEFT, L[r]);
-        wm_hit[r - off] = (SDL_FRect){ x + 20, ry, w - 40, 48 };
+        wm_hit[ri] = (SDL_FRect){ x + 20, ry, w - 40, 48 };
         if (r == 0 && here < 0) {                     // (the arrows: taps change which channel)
             float lw = ui_text_width(FONT_UI_BOLD, 19, "Keep this in  ");
             wm_arrow[0] = (SDL_FRect){ x + 70 + lw - 10, ry, 34, 48 };
@@ -2816,6 +3165,29 @@ static void draw_watch_menu(void) {
 }
 
 // Returns true when the key was used by the menu.
+// The Updates card's button: check again / download and install / restart (Switch) or open
+// the download page (PC).
+static void upd_card_act(void) {
+    char v[24]; int us = upd_state(v, sizeof(v));
+    if (us != 2) { upd_check(UPD_REPO, APP_VERSION, UPD_ASSET); return; }
+#ifdef __SWITCH__
+    int is = upd_install_state(NULL, NULL, 0);
+    if (is == 1) return;                                          // (downloading)
+    if (is == 2) {                                                // ready: close, and the new one goes in on the way out
+        // (No automatic restart: from a home-screen forwarder the Homebrew Menu's "start this next"
+        // isn't there, and Switch 0f73dc6 ended on "closed because of an error". Start it again yourself.)
+        log_printf("update: closing to put the new version in - start SPELUNKR again");
+        quit_requested = true;
+        return;
+    }
+    if (!nro_path[0]) { toast("Couldn't tell where SPELUNKR is on the SD card - get it from GitHub instead", -1, 0); return; }
+    upd_install(nro_path);
+#else
+    const char* url = upd_page_url();
+    if (url) { int r = SDL_OpenURL(url); log_printf("update: open %s (%s)", url, r == 0 ? "ok" : SDL_GetError()); }
+#endif
+}
+
 static bool menu_key(SDL_Keycode k) {
     if (menu.card == 3) { ed_key(k); return true; }
     if (menu.card == 4) { fav_card_key(k); return true; }
@@ -2826,6 +3198,10 @@ static bool menu_key(SDL_Keycode k) {
     if (menu.card == 9) { name_card_key(k); return true; }
     if (menu.card == 10) { my_card_key(k); return true; }
     if (menu.card == 11) { ln_card_key(k); return true; }
+    if (menu.card == 14 && (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE)) { upd_card_act(); return true; }
+#ifndef __SWITCH__
+    if (menu.card == 12 && (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE)) { open_logs_folder(); return true; }
+#endif
     if (menu.card) {
         if (k == SDLK_ESCAPE || k == SDLK_BACKSPACE || k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE) menu.card = 0;
         return true;
@@ -2924,7 +3300,8 @@ static void watch_tap(float mx, float my, uint64_t now) {
         return;
     }
     if (dp_state() == DP_ERROR) { char id_[64]; snprintf(id_, sizeof(id_), "%s", cfg.last); tune(id_); return; }
-    if (toast_ch >= 0 && toast_until > now && my >= 112 && my < 152) { fav_open_in_guide(toast_ch, toast_t); toast_until = 0; toast_ch = -1; return; }
+    if (pip_hit.w > 0 && hit(&pip_hit, mx, my)) { if (cfg.pip_mode == 2) pip_swap(); else { gui_open(&gui, G, cfg.last, guide_now_ms()); guide_refresh(); } return; }
+    if (fav_heads_up() && hit(&crawl_hit, mx, my)) { fav_open_in_guide(crawl.fav_ch, crawl.fav_t); crawl.fav_ch = -1; return; }
     bool on_tv = shown_view != VIEW_FULL;                        // (on a set or in a room the banner is on its screen)
     if (banner_until > now + 300 && (on_tv ? on_picture : (mx >= 56 && mx < UI_W - 56 && my >= UI_H - 210 && my < UI_H - 92))) {   // the banner: the guide
         gui_open(&gui, G, cfg.last, guide_now_ms()); guide_refresh(); return;
@@ -3065,8 +3442,9 @@ static void menu_wheel(int dy) {
 
 static const char* menu_label(int it) {
     static const char* L[M_N] = { "Look", "TV set", "Room", "Zoom", "Period color", "Guide in a room", "Dimmer", "Fullscreen", "Clock", "Controls bar", "Reactions", "Guide auto-scroll",
-                                  "Volume", "Mute", "Sound sync", "Waiting music", "Static while tuning", "Sound effects", "Captions",
-                                  "Sleep timer", "Start with", "Profiles", "My channels", "3DS remote", "Favorite shows", "Controls", "Open logs folder", "Open rooms folder", "About SPELUNKR", "Quit SPELUNKR" };
+                                  "Volume", "Mute", "Sound sync", "Auto volume", "Waiting music", "Static while tuning", "Sound effects", "Captions",
+                                  "Sleep timer", "Start with", "Profiles", "My channels", "3DS remote", "Favorite shows", "Controls", "Open logs folder", "Open rooms folder", "About SPELUNKR", "Quit SPELUNKR",
+                                  "Lock controls", "Updates", "Stats", "Tips", "Picture-in-picture", "Picture-in-picture size" };
     return L[it];
 }
 
@@ -3112,6 +3490,20 @@ static const char* menu_help(int it) {
     case M_LOGS: return "Logs help track down bugs - each run writes one.";
     case M_ABOUT: return "Version and credits.";
     case M_QUIT: return "Close the app.";
+    case M_AUTOVOL: return "Evens out loud and quiet tapes, so one channel isn't a whisper and the next a shout.";
+    case M_LOCK: return in_pad_mode() ? "Ignore every button and the touch screen (for little hands). Hold L + R and press Y to unlock."
+                                      : "Ignore keys, the mouse and the controller (for little hands). Ctrl+Alt+L, or L + R + Y on a controller, unlocks.";
+#ifdef __SWITCH__
+    case M_UPDATES: return "Check GitHub for a newer SPELUNKR and install it on the SD card (checked against GitHub's fingerprint).";
+    case M_STATS: return "What the player is doing: speed, picture, frames, buffer, how far behind live.";
+#else
+    case M_UPDATES: return "Check GitHub for a newer SPELUNKR (it's checked when the app opens, too).";
+    case M_STATS: return "What the player is doing: speed, picture, frames, buffer, how far behind live. The logs folder is here too.";
+#endif
+    case M_TIPS: return "A few things worth knowing.";
+    case M_PIP: return in_pad_mode() ? "A window in the corner: a mini guide or a second channel. While watching: right stick left / right switches it, up / down changes its channel."
+                                     : "A window in the corner: a mini guide or a second channel. While watching: Shift+Left / Right switches it, Shift+Up / Down changes its channel.";
+    case M_PIPSIZE: return "How big the picture-in-picture window is.";
     default: return "";
     }
 }
@@ -3158,11 +3550,16 @@ static void menu_value(int it, char* out, size_t n) {
     case M_LINK: if (!cfg.link) snprintf(out, n, "Off"); else if (link_host_count()) snprintf(out, n, "%d linked", link_host_count()); else snprintf(out, n, "On"); break;
     case M_MINE: snprintf(out, n, "%d", mine_count_channels()); break;
     case M_FAVS: snprintf(out, n, "%d", fav_count()); break;
+    case M_AUTOVOL: snprintf(out, n, "%s", cfg.auto_vol ? "On" : "Off"); break;
+    case M_PIP: snprintf(out, n, "%s", cfg.pip_mode == 1 ? "Mini guide" : cfg.pip_mode == 2 ? "Second channel" : "Off"); break;
+    case M_PIPSIZE: snprintf(out, n, "%s", cfg.pip_size == 2 ? "Large" : cfg.pip_size == 1 ? "Medium" : "Small"); break;
+    case M_UPDATES: { char v[24]; int us = upd_state(v, sizeof(v));
+        if (us == 2) snprintf(out, n, "v%s is out", v); else if (us == 1) snprintf(out, n, "Up to date"); else snprintf(out, n, "v" APP_VERSION); break; }
     default: break;
     }
 }
 
-static bool menu_has_arrows(int it) { return it <= M_START; }   // (M_ZOOM's < > step 0.1x)
+static bool menu_has_arrows(int it) { return it <= M_START || it == M_PIP || it == M_PIPSIZE; }   // (M_ZOOM's < > step 0.1x)
 
 static void draw_card(const char* title, const char* const* lines, int nlines) {
     float w = 760, h = 96 + nlines * 34.0f, x = (UI_W - w) / 2, y = (UI_H - h) / 2;
@@ -3444,6 +3841,77 @@ static void draw_name_card(void) {
     ui_text(FONT_UI, 14, x + 36, y + h - 48, rgba(C_DIM, 220), ALIGN_LEFT, "Type a name  \xC2\xB7  Enter saves  \xC2\xB7  Esc cancels");
 }
 
+static void draw_stats_card(void) {
+    static char l[11][160];
+    const char* L[11]; int n = 0;
+    DpStats st; dp_stats(&st);
+    int on = guide_online();
+    snprintf(l[n++], sizeof(l[0]), "Version\tv%s (build %s) for %s", APP_VERSION, BUILD_ID, PLATFORM_NAME);
+    snprintf(l[n++], sizeof(l[0]), "Network\t%s", on == 1 ? "online" : on == 0 ? "NO SIGNAL - can't reach spelunkr.tv" : "checking...");
+    snprintf(l[n++], sizeof(l[0]), "Download\t%.0f KB/s", st.kbs);
+    if (st.w) snprintf(l[n++], sizeof(l[0]), "Picture\t%d x %d \xC2\xB7 %s decoder", st.w, st.h, st.decoder ? st.decoder : "software");
+    else snprintf(l[n++], sizeof(l[0]), "Picture\tnone right now");
+    snprintf(l[n++], sizeof(l[0]), "Frames\t%.1f decoded \xC2\xB7 %.1f shown a second \xC2\xB7 %u late", st.decoded_fps, st.shown_fps, st.late_frames);
+    snprintf(l[n++], sizeof(l[0]), "Buffered\t%.1f s", dp_buffered_ms() / 1000.0);
+    { char lg[24]; double lag = dp_live_lag_ms(); if (lag > 500) { fmt_lag(lg, sizeof(lg), lag); snprintf(l[n++], sizeof(l[0]), "Live\t%s behind", lg); } else snprintf(l[n++], sizeof(l[0]), "Live\ton time"); }
+    snprintf(l[n++], sizeof(l[0]), "Volume\t%d%%%s", (int)(dp_volume() * 100 + 0.5f), cfg.auto_vol ? "" : "");
+    if (cfg.auto_vol) snprintf(l[n - 1] + strlen(l[n - 1]), sizeof(l[0]) - strlen(l[n - 1]), " \xC2\xB7 auto volume x%.2f", dp_auto_gain());
+    snprintf(l[n++], sizeof(l[0]), "Tuning\t%s", guide_status()[0] ? guide_status() : "fine");
+#ifdef __SWITCH__
+    snprintf(l[n++], sizeof(l[0]), "Logs\tsdmc:/switch/spelunkr/logs (newest last)");
+#else
+    snprintf(l[n++], sizeof(l[0]), "Logs\tEnter opens the logs folder");
+#endif
+    for (int i = 0; i < n; i++) L[i] = l[i];
+    draw_card("STATS", L, n);
+}
+
+static void draw_tips_card(void) {
+    static char l[9][200];
+    const char* L[9]; int n = 0;
+    snprintf(l[n++], sizeof(l[0]), "Guide\t%s - what's on every channel, now and later", in_label(A_GUIDE));
+    snprintf(l[n++], sizeof(l[0]), "Spelunk\t%s - jump to a surprise channel", in_label(A_SPELUNK));
+    snprintf(l[n++], sizeof(l[0]), "Star a show\t%s while it's on - a bulletin says when it's on again", in_label(A_FAVORITE));
+    snprintf(l[n++], sizeof(l[0]), "TV sets, rooms\t%s, or Menu > PICTURE: a 50s-90s set, or the TV in a room", in_label(A_VIEWS));
+    snprintf(l[n++], sizeof(l[0]), "Chat\t%s - spelunkr.tv's chat; send a reaction", in_label(A_CHAT));
+    snprintf(l[n++], sizeof(l[0]), "Bulletins\tNew channels, favorites and lost signal crawl along the bottom");
+#ifdef __SWITCH__
+    snprintf(l[n++], sizeof(l[0]), "Lock\tMenu > CHANNELS > Lock controls; hold L + R and press Y to unlock");
+#else
+    snprintf(l[n++], sizeof(l[0]), "Screenshot\tF12 - saved in Pictures/SPELUNKR");
+    snprintf(l[n++], sizeof(l[0]), "Lock\tCtrl+Alt+L (or L + R + Y) locks and unlocks the controls");
+#endif
+    snprintf(l[n++], sizeof(l[0]), "Any button\tMenu > APP > Controls changes any key or button");
+    for (int i = 0; i < n; i++) L[i] = l[i];
+    draw_card("TIPS", L, n);
+}
+
+static void draw_updates_card(void) {
+    static char l[6][200];
+    const char* L[6]; int n = 0;
+    char v[24]; int us = upd_state(v, sizeof(v));
+    snprintf(l[n++], sizeof(l[0]), "This one\tv%s", APP_VERSION);
+    snprintf(l[n++], sizeof(l[0]), "Newest\t%s%s", us == 0 ? "checking GitHub..." : us < 0 ? "couldn't check (no connection?)" : "v", us > 0 ? v : "");
+#ifdef __SWITCH__
+    int pct = 0; char msg[160] = "";
+    int is = upd_install_state(&pct, msg, sizeof(msg));
+    if (us == 2 && is == 1) snprintf(l[n++], sizeof(l[0]), "Downloading\tabout 26 MB - keep SPELUNKR open...");
+    else if (us == 2 && is == 2) snprintf(l[n++], sizeof(l[0]), "Ready\tA closes SPELUNKR to put it in - then start it again");
+    else if (us == 2 && is < 0) snprintf(l[n++], sizeof(l[0]), "Didn't work\t%s - A tries again", msg);
+    else if (us == 2) snprintf(l[n++], sizeof(l[0]), "Install\tA downloads it, checks it against GitHub, and swaps it in");
+    else if (us == 1) snprintf(l[n++], sizeof(l[0]), "Up to date\tA checks again");
+    else if (us < 0) snprintf(l[n++], sizeof(l[0]), "\tA tries again");
+    snprintf(l[n++], sizeof(l[0]), "Where\t%s", nro_path[0] ? nro_path : "unknown - update from GitHub by hand");
+#else
+    if (us == 2) snprintf(l[n++], sizeof(l[0]), "Get it\tEnter opens the download page");
+    else if (us == 1) snprintf(l[n++], sizeof(l[0]), "Up to date\tEnter checks again");
+    else if (us < 0) snprintf(l[n++], sizeof(l[0]), "\tEnter tries again");
+#endif
+    snprintf(l[n++], sizeof(l[0]), "From\tgithub.com/" UPD_REPO "/releases");
+    for (int i = 0; i < n; i++) L[i] = l[i];
+    draw_card("UPDATES", L, n);
+}
+
 static void draw_menu(void) {
     uint64_t now = SDL_GetTicks64();
     float t = (now - menu.opened_at) / 160.0f; if (t > 1) t = 1;
@@ -3457,16 +3925,23 @@ static void draw_menu(void) {
     if (menu.card == 9) { draw_name_card(); return; }
     if (menu.card == 10) { draw_my_card(); return; }
     if (menu.card == 11) { draw_link_card(); return; }
+    if (menu.card == 12) { draw_stats_card(); return; }
+    if (menu.card == 13) { draw_tips_card(); return; }
+    if (menu.card == 14) { draw_updates_card(); return; }
     if (menu.card == 2) {
         static const char* L[] = {
-            "SPELUNKR for " PLATFORM_NAME " (unofficial), build " BUILD_ID,
+            "SPELUNKR for " PLATFORM_NAME " (unofficial) v" APP_VERSION ", build " BUILD_ID,
             "A fan-made client for spelunkr.tv - free TV built from the Internet Archive.",
             "Not made by spelunkr. Watch it on the web at spelunkr.tv.",
             "Reaction art: Twemoji (CC-BY 4.0, Twitter, Inc. and contributors).",
             "The schedule comes straight from spelunkr's timetable, so every channel",
             "plays exactly what the website plays, at the same moment.",
             "Made by The Logical Shaman. Bug reports: send the newest log",
-            "(Menu > APP > Open logs folder).",
+#ifdef __SWITCH__
+            "(on the SD card in switch/spelunkr/logs).",
+#else
+            "(Menu > APP > Stats, then Enter opens the logs folder).",
+#endif
         };
         draw_card("ABOUT", L, (int)(sizeof(L) / sizeof(L[0])));
         return;
@@ -3574,6 +4049,81 @@ static void save_screenshot(const char* path) {
     SDL_FreeSurface(s);
 }
 
+static void mkdir_p(const char* p);
+
+// Once a frame: what the crawl should announce (guide events, signal, a slow tape, battery, updates).
+static void bulletins_tick(uint64_t now) {
+    char ev[220];
+    while (guide_take_event(ev, sizeof(ev))) crawl_post(ev);
+    static int last_net = -1; static uint64_t no_sig_at;
+    int on = guide_online();
+    if (on == 0 && (last_net != 0 || now - no_sig_at > 45000)) { no_sig_at = now; crawl_post("NO SIGNAL: can't reach spelunkr.tv - check the connection. Still trying..."); }
+    if (on == 1 && last_net == 0) crawl_post("SIGNAL RESTORED: back on the air");
+    last_net = on;
+    static uint32_t last_el; static uint64_t tuning_said;
+    uint32_t el = dp_tune_elapsed_ms();
+    if (el < last_el) tuning_said = 0;                         // (a new tune)
+    last_el = el;
+    if (dp_state() == DP_BUFFERING && !dp_has_video() && el > 20000 && (!tuning_said || now - tuning_said > 40000)) {
+        tuning_said = now;
+        crawl_post("STILL TUNING: this tape is taking a while to load - hang tight");
+    }
+    static uint64_t bat_at; static int bat_said = 101;
+    if (now - bat_at > 30000) {
+        bat_at = now;
+        bool chg = false; int pct = plat_battery(&chg);
+        if (pct >= 0 && !chg && ((pct <= 15 && bat_said > 15) || (pct <= 5 && bat_said > 5))) {
+            char m[120]; snprintf(m, sizeof(m), "LOW BATTERY: %d%% left - plug in to keep watching", pct);
+            crawl_post(m); bat_said = pct;
+        } else if (chg || pct > 20) bat_said = 101;
+    }
+    static bool upd_said; static uint64_t upd_next;
+    char v[24];
+    if (!upd_said && upd_state(v, sizeof(v)) == 2) {
+        upd_said = true;
+        char m[160]; snprintf(m, sizeof(m), "UPDATE: SPELUNKR v%s is out - Menu > APP > Updates", v);
+        crawl_post(m);
+    }
+    if (!upd_next) upd_next = now + 12ull * 3600000;
+    else if (now >= upd_next) { upd_next = now + 12ull * 3600000; if (upd_state(NULL, 0) != 2) upd_check(UPD_REPO, APP_VERSION, UPD_ASSET); }
+}
+
+static const char* facts_hook(const char* title, const char* year) { return facts_get(title, year, NULL); }
+
+#ifndef __SWITCH__
+// F12: a PNG of what's on screen in Pictures/SPELUNKR (taken after the frame is drawn).
+static bool user_shot_pending;
+static void user_screenshot(void) {
+    char dir[700];
+    const char* xdg = getenv("XDG_PICTURES_DIR");
+#ifdef _WIN32
+    const char* home = getenv("USERPROFILE");
+    snprintf(dir, sizeof(dir), "%s\\Pictures", home ? home : ".");
+    mkdir_p(dir);
+    strncat(dir, "\\SPELUNKR", sizeof(dir) - strlen(dir) - 1);
+    (void)xdg;
+#else
+    const char* home = getenv("HOME");
+    if (xdg && xdg[0]) snprintf(dir, sizeof(dir), "%s", xdg);
+    else snprintf(dir, sizeof(dir), "%s/Pictures", home ? home : ".");
+    mkdir_p(dir);
+    strncat(dir, "/SPELUNKR", sizeof(dir) - strlen(dir) - 1);
+#endif
+    mkdir_p(dir);
+    time_t t = time(NULL); struct tm* lt = localtime(&t);
+    char name[64]; strftime(name, sizeof(name), "SPELUNKR-%Y-%m-%d-%H%M%S.png", lt);
+    char path[800]; snprintf(path, sizeof(path), "%s/%s", dir, name);
+    int w, h;
+    SDL_GetRendererOutputSize(ren, &w, &h);
+    uint8_t* px = malloc((size_t)w * h * 4);
+    bool ok = px && SDL_RenderReadPixels(ren, NULL, SDL_PIXELFORMAT_RGBA32, px, w * 4) == 0 && png_write_rgba(path, px, w, h, w * 4);
+    free(px);
+    log_printf("screenshot: %s %s", path, ok ? "saved" : "FAILED");
+    char m[200]; snprintf(m, sizeof(m), ok ? "Screenshot saved: Pictures/SPELUNKR/%s" : "Couldn't save the screenshot", name);
+    toast(m, -1, 0);
+}
+#endif
+
 // ---------------------------------------------------------------- startup
 
 static char* slurp(const char* path) {
@@ -3607,6 +4157,15 @@ int main(int argc, char** argv) {
     double quit_after = 0;
     struct { double at; SDL_Keycode key; char name[24]; } keys[32]; int nkeys = 0, key_i = 0;   // --keys 5:Up,10:Backspace (tests)
     int win_w = 1280, win_h = 720;
+#ifdef __SWITCH__
+    if (argc > 0 && argv[0] && !strncmp(argv[0], "sdmc:/", 6) && strstr(argv[0], ".nro")) snprintf(nro_path, sizeof(nro_path), "%s", argv[0]);
+    bool upd_leftover = false;
+    if (nro_path[0]) {                                   // an update downloaded last time that didn't go in
+        char nw[640]; snprintf(nw, sizeof(nw), "%s.new", nro_path);
+        FILE* f = fopen(nw, "rb");
+        if (f) { fclose(f); remove(nw); upd_leftover = true; }
+    }
+#endif
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--data") && i + 1 < argc) snprintf(data_base, sizeof(data_base), "%s", argv[++i]);
         else if (!strcmp(argv[i], "--fallback") && i + 1 < argc) snprintf(fallback_base, sizeof(fallback_base), "%s", argv[++i]);
@@ -3615,6 +4174,7 @@ int main(int argc, char** argv) {
             shot_prefix = argv[++i];
             for (char* t = strtok(argv[++i], ","); t && nshots < 16; t = strtok(NULL, ",")) shots[nshots++] = atof(t);
         }
+        else if (!strcmp(argv[i], "--bulletin") && i + 1 < argc) crawl_post(argv[++i]);   // (tests: a crawl from the start)
         else if (!strcmp(argv[i], "--quit-after") && i + 1 < argc) quit_after = atof(argv[++i]);
         else if (!strcmp(argv[i], "--keys") && i + 1 < argc) {
             for (char* t = strtok(argv[++i], ","); t && nkeys < 32; t = strtok(NULL, ",")) {
@@ -3630,7 +4190,7 @@ int main(int argc, char** argv) {
     plat_init();
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");      // touch is handled directly (taps, drags), not as a mouse
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) < 0) { fprintf(stderr, "SDL: %s\n", SDL_GetError()); return 1; }
-    for (int k = 0; k < nkeys; k++) keys[k].key = SDL_GetKeyFromName(keys[k].name);
+    for (int k = 0; k < nkeys; k++) keys[k].key = SDL_GetKeyFromName(strncmp(keys[k].name, "S-", 2) ? keys[k].name : keys[k].name + 2);   // (S-Right = Shift+Right)
 #ifdef __SWITCH__
     snprintf(pref_dir, sizeof(pref_dir), "sdmc:/switch/spelunkr/");   // settings, cache, logs on the SD card
     mkdir_p("sdmc:/switch/spelunkr");
@@ -3660,6 +4220,11 @@ int main(int argc, char** argv) {
         log_open_session(logs, stamp, PLATFORM_NAME, BUILD_ID);
     }
     log_printf("SPELUNKR for " PLATFORM_NAME " (unofficial) build %s - data %s", BUILD_ID, data_base);
+#ifdef __SWITCH__
+    log_printf("app: v%s at %s", APP_VERSION, nro_path[0] ? nro_path : "(unknown path)");
+    if (upd_leftover) log_printf("update: a downloaded update was left from last time (it didn't go in) - removed");
+    { char tr[200]; plat_last_exit(tr, sizeof(tr)); if (tr[0]) log_printf("app: last exit got to: %s", tr); }
+#endif
 
     char assets[700], path[800];
 #ifdef __SWITCH__
@@ -3744,6 +4309,7 @@ int main(int argc, char** argv) {
     DpConfig dc = { glue_src, data_base, fallback_base, cache_dir, ca_path[0] ? ca_path : NULL };
     if (!dp_init(&dc)) log_printf("player: no sound device - playing silently is not supported yet");
     dp_set_volume(cfg.volume);
+    pip_init(&dc);
     chan_lock = SDL_CreateMutex();
     G = calloc(1, sizeof(GuideData));
     Gall = calloc(1, sizeof(GuideData));
@@ -3753,7 +4319,12 @@ int main(int argc, char** argv) {
     char* guide_js = slurp(path);
     if (!guide_js) log_printf("missing %s - the guide will be empty", path);
     GuideConfig gc = { glue_src, guide_js ? guide_js : "", data_base, fallback_base, cache_dir, ca_path[0] ? ca_path : NULL };
+    { char sp[800]; snprintf(sp, sizeof(sp), "%schannels-seen.txt", pref_dir); guide_set_seen_file(sp); }   // (NEW CHANNEL bulletins)
     guide_start(&gc);
+    extras_start(ca_path[0] ? ca_path : NULL, cache_dir);          // show facts, update checks
+    gui_facts = facts_hook;
+    upd_check(UPD_REPO, APP_VERSION, UPD_ASSET);
+    dp_set_auto_volume(cfg.auto_vol != 0);
     {   // chat + reactions worker
         snprintf(path, sizeof(path), "%s/chat-rooms.json", assets);
         char* rooms = slurp(path);
@@ -3776,8 +4347,12 @@ int main(int argc, char** argv) {
     else snprintf(first, sizeof(first), "%s", want_channel ? want_channel : cfg.last);
     if (first[0]) tune(first);
     hints_until = SDL_GetTicks64() + 6000;
+    if (cfg.pip_mode == 2 && cfg.pip_ch[0]) pip_tune(cfg.pip_ch);
     if (prof_count() >= 2 && !prof_me()->kid && !want_channel) {   // "Who's watching?" (a kid profile reopens as itself)
         menu.open = true; menu.card = 5; menu.picker = true; menu.pf_row = prof_cur(); menu.opened_at = SDL_GetTicks64();
+    } else if (!cfg.tips_seen && !want_channel && !shot_prefix) {   // first run: a few tips
+        menu.open = true; menu.card = 13; menu.opened_at = SDL_GetTicks64();
+        cfg.tips_seen = 1; config_save();
     }
 
     uint64_t t0 = SDL_GetTicks64();
@@ -3792,6 +4367,7 @@ int main(int argc, char** argv) {
                 log_printf("test: tap %d,%d", tx, ty);
             } else {
                 k.type = SDL_KEYDOWN; k.key.keysym.sym = keys[key_i].key;
+                if (!strncmp(keys[key_i].name, "S-", 2)) k.key.keysym.mod = KMOD_SHIFT;
                 log_printf("test: key %s", SDL_GetKeyName(keys[key_i].key));
             }
             SDL_PushEvent(&k);
@@ -3799,6 +4375,37 @@ int main(int argc, char** argv) {
         }
         while (SDL_PollEvent(&e)) {
             uint64_t now = SDL_GetTicks64();
+            if (e.type == SDL_QUIT) { running = false; continue; }
+#ifndef __SWITCH__
+            if (e.type == SDL_KEYDOWN && e.key.windowID != SYNTH_KEY && e.key.keysym.sym == SDLK_F12) { if (!e.key.repeat) user_shot_pending = true; continue; }
+#endif
+            {   // lock / unlock: L + R + Y on a controller, Ctrl+Alt+L on a keyboard
+#ifdef __SWITCH__
+                const SDL_GameControllerButton LOCK_Y = SDL_CONTROLLER_BUTTON_X;   // (by position: the printed Y)
+#else
+                const SDL_GameControllerButton LOCK_Y = SDL_CONTROLLER_BUTTON_Y;
+#endif
+                bool combo = false;
+                if (e.type == SDL_KEYDOWN && e.key.windowID != SYNTH_KEY && !e.key.repeat && e.key.keysym.sym == SDLK_l &&
+                    (e.key.keysym.mod & KMOD_CTRL) && (e.key.keysym.mod & KMOD_ALT)) combo = true;
+                if (e.type == SDL_CONTROLLERBUTTONDOWN && e.cbutton.padding1 != PAD_REPEAT) {
+                    SDL_GameController* lgc = SDL_GameControllerFromInstanceID(e.cbutton.which);
+                    if (lgc && SDL_GameControllerGetButton(lgc, SDL_CONTROLLER_BUTTON_LEFTSHOULDER) && SDL_GameControllerGetButton(lgc, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) &&
+                        SDL_GameControllerGetButton(lgc, LOCK_Y)) combo = true;
+                }
+                if (combo) { lock_controls(!controls_locked); continue; }
+                if (controls_locked) {
+                    static uint64_t note_at;
+                    bool press = e.type == SDL_KEYDOWN || e.type == SDL_MOUSEBUTTONDOWN || e.type == SDL_FINGERDOWN || (e.type == SDL_CONTROLLERBUTTONDOWN && e.cbutton.padding1 != PAD_REPEAT);
+                    bool input = press || e.type == SDL_KEYUP || e.type == SDL_MOUSEBUTTONUP || e.type == SDL_MOUSEWHEEL || e.type == SDL_FINGERUP || e.type == SDL_FINGERMOTION ||
+                                 e.type == SDL_MULTIGESTURE || e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP || e.type == SDL_CONTROLLERAXISMOTION || e.type == SDL_TEXTINPUT;
+                    if (press && now - note_at > 3000) {
+                        note_at = now;
+                        toast(in_pad_mode() ? "Controls locked - hold L + R and press Y to unlock" : "Controls locked - Ctrl+Alt+L to unlock", -1, 0);
+                    }
+                    if (input) continue;
+                }
+            }
             if (e.type == SDL_CONTROLLERAXISMOTION && (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX || e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY)) {
                 // The left stick: with the chat open it only sizes the chat, as before (any direction:
                 // left / up bigger); otherwise a flick left / right is a sideways swipe - the next TV
@@ -3948,6 +4555,10 @@ int main(int argc, char** argv) {
                 hints_until = now + 4000;
                 int bt = e.cbutton.button;
                 if (menu.open && menu.card == 3 && menu.ed_capture == 2) { ed_button(bt); continue; }
+                if (bt == SDL_CONTROLLER_BUTTON_LEFTSHOULDER || bt == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {   // both shoulders: the lock combo coming, not sync
+                    SDL_GameController* sgc = SDL_GameControllerFromInstanceID(e.cbutton.which);
+                    if (sgc && SDL_GameControllerGetButton(sgc, SDL_CONTROLLER_BUTTON_LEFTSHOULDER) && SDL_GameControllerGetButton(sgc, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) { held.on = false; continue; }
+                }
                 if (sleeping) { wake_up(); continue; }
                 SDL_Keycode k = 0;
                 if (menu.open || gui.open || wm.open || pk.open) {   // menus, the guide and the picker: fixed navigation
@@ -3966,6 +4577,7 @@ int main(int argc, char** argv) {
                     case SDL_CONTROLLER_BUTTON_BACK: k = SDLK_ESCAPE; break;
                     case SDL_CONTROLLER_BUTTON_START: k = gui.open ? SDLK_g : SDLK_ESCAPE; break;
                     case IN_BTN_ZL: k = pk.open ? SDLK_ESCAPE : 0; break;
+                    case IN_BTN_ZR: k = gui.open && !wm.open && !menu.open ? SDLK_i : 0; break;   // guide: the info card, big
                     default: break;
                     }
                 } else if (chat_ui.open && (bt == SDL_CONTROLLER_BUTTON_A || bt == SDL_CONTROLLER_BUTTON_B)) {
@@ -3991,7 +4603,7 @@ int main(int argc, char** argv) {
                 int r = -1;
                 float mx_ = (float)e.button.x, my_ = (float)e.button.y;
                 if (hit(&wm_arrow[0], mx_, my_) || hit(&wm_arrow[1], mx_, my_)) { wm.row = 0; wm_key(hit(&wm_arrow[1], mx_, my_) ? SDLK_RIGHT : SDLK_LEFT); continue; }
-                for (int i = 0; i < 4; i++) if (hit(&wm_hit[i], mx_, my_)) r = i;
+                for (int i = 0; i < 5; i++) if (hit(&wm_hit[i], mx_, my_)) r = i;
                 if (r >= 0) { wm.row = r; wm_do(r); } else wm.open = false;
             }
             else if (e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT && gui.open) {
@@ -4030,6 +4642,8 @@ int main(int argc, char** argv) {
                 float mx = (float)e.button.x, my = (float)e.button.y;
                 if (!knob_end()) watch_tap(mx, my, now);                 // pressed and let go: a click on the knob
             }
+            else if (e.type == SDL_MOUSEWHEEL && !gui.open && !menu.open && !wm.open && pip_hit.w > 0 && cfg.pip_mode == 2 && hit(&pip_hit, chat_ui.mouse_x, chat_ui.mouse_y))
+                pip_step(e.wheel.y > 0 ? +1 : -1);                    // the wheel over the corner: its channel
             else if (e.type == SDL_MOUSEWHEEL && !gui.open && !menu.open && !wm.open && !(chat_ui.open && chat_ui.mouse_x >= CHAT_X)) {
                 int num; float kx, ky;                                   // the wheel: over a knob turns it, else zooms
                 int vt = view_is_frame(shown_view) ? view_touch(shown_view, chat_ui.mouse_x, chat_ui.mouse_y, &num, &kx, &ky) : VT_NONE;
@@ -4092,7 +4706,7 @@ int main(int argc, char** argv) {
                     if (e.key.windowID != SYNTH_KEY && (k == SDLK_UP || k == SDLK_DOWN)) { chat_scroll(k == SDLK_UP ? 60.0f : -60.0f); continue; }
                     if (k == SDLK_LEFT || k == SDLK_MINUS) { chat_ui.sel = (chat_ui.sel + SOCIAL_REACTIONS - 1) % SOCIAL_REACTIONS; continue; }
                     if (k == SDLK_RIGHT || k == SDLK_EQUALS) { chat_ui.sel = (chat_ui.sel + 1) % SOCIAL_REACTIONS; continue; }
-                    if ((k == SDLK_RETURN || k == SDLK_KP_ENTER) && !digits[0] && !(toast_ch >= 0 && toast_until > now)) { react_send(chat_ui.sel); continue; }
+                    if ((k == SDLK_RETURN || k == SDLK_KP_ENTER) && !digits[0] && !fav_heads_up()) { react_send(chat_ui.sel); continue; }
                     if (k >= SDLK_1 && k <= SDLK_7 && e.key.windowID != SYNTH_KEY) { chat_ui.sel = (int)(k - SDLK_1); react_send(chat_ui.sel); continue; }
                 }
                 if (k >= SDLK_0 && k <= SDLK_9) {
@@ -4102,15 +4716,26 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 // A favorite just started somewhere: the guide button opens the guide right on it.
-                if ((k == SDLK_g || k == SDLK_TAB || (k == SDLK_RETURN && !digits[0])) && toast_ch >= 0 && toast_until > now) {
-                    fav_open_in_guide(toast_ch, toast_t); toast_until = 0; toast_ch = -1;
+                if ((k == SDLK_g || k == SDLK_TAB || (k == SDLK_RETURN && !digits[0])) && fav_heads_up()) {
+                    fav_open_in_guide(crawl.fav_ch, crawl.fav_t); crawl.fav_ch = -1;
+                    continue;
+                }
+                SDL_Keycode raw = e.key.keysym.sym;                     // (Shift+arrows: the arrows themselves, not their bindings)
+                bool shift = ((SDL_GetModState() | e.key.keysym.mod) & KMOD_SHIFT) && e.key.windowID != SYNTH_KEY;
+                if ((raw == SDLK_UP || raw == SDLK_DOWN) && shift && cfg.pip_mode) {
+                    if (cfg.pip_mode == 2) pip_step(raw == SDLK_UP ? +1 : -1);   // Shift+Up / Down: the corner's channel
+                    else pip_browse_step(raw == SDLK_UP ? -1 : +1);             // ...or the mini guide's highlight
+                    continue;
+                }
+                if ((raw == SDLK_LEFT || raw == SDLK_RIGHT) && shift) {
+                    pip_cycle(raw == SDLK_RIGHT ? +1 : -1);                    // Shift+Left / Right: the corner's mode
                     continue;
                 }
                 switch (k) {
                 case SDLK_ESCAPE: menu_open(); break;
                 case SDLK_UP: case SDLK_PAGEUP: step_channel(+1); break;
                 case SDLK_DOWN: case SDLK_PAGEDOWN: step_channel(-1); break;
-                case SDLK_BACKSPACE: last_channel(); break;
+                case SDLK_BACKSPACE: if (cfg.pip_mode == 2 && cfg.pip_ch[0]) pip_swap(); else if (!pip_browse_watch()) last_channel(); break;
                 case SDLK_RETURN: case SDLK_KP_ENTER:
                     if (digits[0]) { tune_dial(digits); digits[0] = 0; }
                     else if (dp_state() == DP_ERROR) { char id_[64]; snprintf(id_, sizeof(id_), "%s", cfg.last); tune(id_); }
@@ -4161,16 +4786,23 @@ int main(int argc, char** argv) {
                     SDL_PushEvent(&ke);
                 }
             } else if (rs_y == 0) step_at = 0;
-            if (free_ui && fabsf(rs_x) > 0.6f && now - dim_at > 280) {   // the dimmer, a step at a time while held
-                dim_at = now;
-                int d = cfg.dim + (rs_x > 0 ? -1 : +1);                    // right: brighter, left: darker
-                if (d >= 0 && d <= 8 && d != cfg.dim) {
-                    cfg.dim = d; config_save(); click();
-                    char t[60];
-                    if (d) snprintf(t, sizeof(t), "Dimmer: %d%% darker", d * 10); else snprintf(t, sizeof(t), "Dimmer: off");
-                    toast(t, -1, 0);
-                }
-            } else if (fabsf(rs_x) <= 0.6f) dim_at = 0;
+            {   // watching with a second channel in the corner: up / down changes the corner's channel
+                static uint64_t pip_at;
+                if (free_ui && !chat_ui.open && !gui.open && cfg.pip_mode && fabsf(rs_y) > 0.6f && fabsf(rs_y) > fabsf(rs_x)) {
+                    if (now - pip_at > (cfg.pip_mode == 1 ? 220 : 380)) {
+                        pip_at = now;
+                        if (cfg.pip_mode == 2) pip_step(rs_y < 0 ? +1 : -1);   // up: the next channel, like the D-pad
+                        else pip_browse_step(rs_y < 0 ? -1 : +1);           // the mini guide: up moves up the list
+                    }
+                } else if (fabsf(rs_y) <= 0.6f) pip_at = 0;
+            }
+            {   // left / right: the corner's mode, a step per push (the dimmer is in the Menu)
+                static bool rx_held;
+                if (free_ui && !chat_ui.open && !gui.open && fabsf(rs_x) > 0.6f && fabsf(rs_x) > fabsf(rs_y)) {
+                    if (!rx_held) { rx_held = true; pip_cycle(rs_x > 0 ? +1 : -1); }
+                } else if (fabsf(rs_x) <= 0.35f) rx_held = false;
+                (void)dim_at;
+            }
         }
         {   static uint64_t last_f;                                    // right stick: smooth chat scrolling
             float dt = last_f ? (float)(now - last_f) / 1000.0f : 0; last_f = now;
@@ -4204,7 +4836,7 @@ int main(int argc, char** argv) {
             double lag_now = dp_paused() || sleeping ? 0 : behind_ms();
             if (lag_now > 30000 && dp_state() == DP_PLAYING && now >= next_try) {
                 // The console slept (the Switch's clock jumps; ours doesn't): nothing buffered can cover it.
-                log_printf("live: %.0f s behind (the console slept?) - re-tuning now", lag_now / 1000);
+                log_printf("live: %.0f s behind (the console slept, or the tape's server is slow) - re-tuning now", lag_now / 1000);
                 next_try = now + 5000; behind_since = 0;
                 char id_[48]; snprintf(id_, sizeof(id_), "%s", cfg.last); tune(id_);
             }
@@ -4218,6 +4850,8 @@ int main(int argc, char** argv) {
                         // tapes on Switch Wi-Fi). A re-tune would only start over 20 s behind again.
                         static uint64_t said;
                         if (now - said > 60000) { said = now; log_printf("live: behind because the tape outruns the connection - staying (no re-tune)"); }
+                        static uint64_t slow_for;
+                        if (slow_for != tune_at) { slow_for = tune_at; crawl_post("SLOW TAPE: this one's bigger than the connection can carry - it may pause to catch up"); }
                         behind_since = now - 4000;
                     }
                     else if (now - behind_since > 15000) {
@@ -4257,7 +4891,18 @@ int main(int argc, char** argv) {
         captions_update();
         social_set_chat_open(chat_ui.open && !cfg.chat_mini && !gui.open);   // (folded: no messages to fetch)
         dp_update(ren);
+        {   // Switch: a big tape on the main screen (or a sound device that gave out) pauses the corner
+#ifdef __SWITCH__
+            bool heavy = (!dp_hw_decoding() && dp_video_height() > 576) || dp_sound_dead();   // (NVDEC: no pause)
+#else
+            bool heavy = false;
+#endif
+            pip_set_paused(cfg.pip_mode == 2 && heavy);
+            pip_pending_tick(now);
+        }
+        pip_tex = pip_update(ren, &pip_asp, &pip_st);
         check_favorite_starts();
+        bulletins_tick(now);
         ui_frame_begin();
         uint64_t f0 = SDL_GetPerformanceCounter();
         extern unsigned ui_dbg_size, ui_dbg_render, ui_dbg_deferred; ui_dbg_size = ui_dbg_render = ui_dbg_deferred = 0;
@@ -4268,6 +4913,9 @@ int main(int argc, char** argv) {
         if (menu.open && toast_until > now) draw_bulletin_at(toast_text, 14);   // (what a menu action did, above the menu)
         draw_pair_card();                                 // (over the menu and the guide too)
         if (cfg.dim > 0) ui_rect(0, 0, UI_W, UI_H, rgba(0x000000, (uint8_t)(cfg.dim * 25)));   // dimmer (over everything)
+#ifndef __SWITCH__
+        if (user_shot_pending) { user_shot_pending = false; user_screenshot(); }
+#endif
         double el = (now - t0) / 1000.0;
         if (shot_prefix && shot_i < nshots && el >= shots[shot_i]) {
             char sp[700]; snprintf(sp, sizeof(sp), "%s_%02d.bmp", shot_prefix, (int)shots[shot_i]);
@@ -4294,6 +4942,8 @@ int main(int argc, char** argv) {
         if (quit_after > 0 && el >= quit_after) running = false;
     }
     social_stop();
+    pip_quit();
+    extras_stop();
     subs_stop();
     guide_stop();
     view_quit();

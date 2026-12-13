@@ -24,6 +24,7 @@ typedef struct {
     uint64_t tick_at;      // last gui_tick (for frame time)
     double win_goal;       // after a sideways drag the time axis settles on a half hour
     bool   hdrag;
+    bool   expanded;       // the info card big, the grid hidden (I / ZR / a tap on the card)
 } GuideUi;
 
 // What the PiP "TV" shows: the caller draws the live picture into the given rect.
@@ -49,6 +50,7 @@ void gui_drag_end(GuideUi* u);
 void gui_tick(GuideUi* u, const GuideData* g, double now);
 void gui_touch(GuideUi* u);          // any input: restarts the idle timer
 extern bool gui_autoscroll;
+extern const char* (*gui_facts)(const char* title, const char* year);   // about a show: text, "" none, NULL still looking
 extern bool (*gui_fav_channel)(const char* id);   // a ★ beside favorite channels (profiles)          // Menu > PICTURE > Guide auto-scroll
 // On a room's TV the guide is just its listings (no picture, no info card), more rows of them.
 void gui_set_tv_mode(bool on);

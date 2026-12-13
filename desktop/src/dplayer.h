@@ -49,6 +49,11 @@ uint32_t    dp_tune_elapsed_ms(void);       // since the current tune began
 
 void  dp_set_volume(float gain);            // 0..4 (1 = as decoded)
 float dp_volume(void);
+void  dp_set_auto_volume(bool on);         // evens out loud and quiet tapes
+float dp_auto_gain(void);
+int   dp_video_height(void);              // the tape on now: its picture height (0 = not known yet / no picture)
+bool  dp_hw_decoding(void);               // the main picture is decoded by the video engine (Switch NVDEC)
+bool  dp_sound_dead(void);                // the sound device stopped (pictures go on, silently)                  // what auto volume applies now (1 = nothing)
 uint64_t dp_last_dry(void);          // when the stream last ran dry (ticks; 0 never)
 void  dp_set_muted(bool m);
 bool  dp_muted(void);

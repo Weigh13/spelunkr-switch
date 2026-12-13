@@ -18,6 +18,7 @@ typedef struct {
 typedef struct {
     char id[48], dial[8], name[64], color[12], desc[300];
     int  first, count;          // its programmes: entries[first .. first+count), sorted by start
+    int  watching;              // viewers on spelunkr.tv right now (live.json; 0 = none / unknown)
 } GuideChannel;
 
 typedef struct {
@@ -47,6 +48,14 @@ int  guide_tune_result(SpkTune* out);                 // refresh now (e.g. the g
 bool guide_snapshot(GuideData* out);
 double guide_now_ms(void);                // spelunkr time (local clock + measured offset)
 const char* guide_status(void);           // "" when fine, else what's wrong
+// Network as the guide sees it (live.json every 60 s, every 10 s while it fails):
+// 1 online, 0 offline (two failed tries in a row), -1 not known yet.
+int guide_online(void);
+// Things to announce (one per call, oldest first): "NEW CHANNEL: CH 5 NAME has joined the
+// lineup". False when there's nothing. channels_seen: file of channel ids already known
+// (the first run only records them).
+bool guide_take_event(char* out, size_t n);
+void guide_set_seen_file(const char* path);
 
 // Helpers on a snapshot
 int  guide_find_channel(const GuideData* g, const char* id);

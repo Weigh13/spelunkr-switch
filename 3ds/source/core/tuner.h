@@ -65,12 +65,17 @@ typedef struct {
     void      (*sleep_ms)(int ms);     // optional real wait (retries while Wi-Fi comes back)
     int         slideshow_ok;          // may switch a too-slow tape to a keyframe slideshow
     int         force_slideshow;       // tests: slideshow from the first keyframe
+    int         progressive_only;      // interlaced H.264 plays sound only (the 3DS decoder shows it green)
     const char* index_cache_dir;       // optional: keep tape indexes here (an existing folder) so reopening a tape skips most round trips
     // Optional: run job(arg) later on a background thread (index cache writes, so a slow
     // card never delays a tune). Return 0 if it can't take the job (it's then dropped).
     // NULL = write right away on the tuner thread.
     int       (*run_later)(void (*job)(void* arg), void* arg);
     volatile int* write_cancel;        // optional: set nonzero (app exiting) to cut a background index write short
+    // Optional: pictures bigger than this play, but archive.org is asked first for a smaller
+    // copy of the same tape (its own derivatives: .ia.mp4, _512kb.mp4...) that fits. 0 = only
+    // look when a tape is over max_width/max_height (then it would have played sound only).
+    uint16_t    soft_width, soft_height;
 } TunerConfig;
 
 // Plays `channel_id` from schedule time start_ms (0 = now) until stop().

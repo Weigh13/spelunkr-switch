@@ -44,6 +44,7 @@ void gui_set_tv_mode(bool on) {
 }
 bool gui_autoscroll = true;
 bool (*gui_fav_channel)(const char* id);
+const char* (*gui_facts)(const char* title, const char* year);
 static float x_of(const GuideUi* u, double t) { return GRID_X0 + (float)((t - u->win_t0) / WIN_MS) * (GRID_X1 - GRID_X0); }
 static double t_of(const GuideUi* u, float x) { return u->win_t0 + (x - GRID_X0) / (GRID_X1 - GRID_X0) * WIN_MS; }
 
@@ -153,6 +154,7 @@ void gui_open(GuideUi* u, const GuideData* g, const char* tuned_id, double now) 
     u->sel_t = now;
     u->win_t0 = floor_slot(now);
     u->free = false;
+    u->expanded = false;
     keep_visible(u, g, now);
     u->view = u->goal;
 }
@@ -225,12 +227,15 @@ void gui_drag_end(GuideUi* u) {
     if (u->hdrag) { u->hdrag = false; u->win_goal = floor_slot(u->win_t0 + SLOT_MS / 2); }   // settle on a half hour
 }
 
-static SDL_FRect act_hit[5];          // the action chips, as last drawn (Watch, star, Time, Spelunk, Back)
+static SDL_FRect act_hit[6];          // the action chips, as last drawn (Watch, star, Time, Spelunk, More, Back)
+static SDL_FRect info_hit;            // the info card (a tap opens it bigger)
 
 int gui_key(GuideUi* u, const GuideData* g, SDL_Keycode k, double now, char* tune_id, size_t n) {
     gui_touch(u);
     const GuideEntry* e = g->nch ? guide_entry_at(g, u->sel, u->sel_t) : NULL;
+    if (u->expanded && (k == SDLK_ESCAPE || k == SDLK_BACKSPACE)) { u->expanded = false; return 0; }   // (back to the grid first)
     switch (k) {
+    case SDLK_i: u->expanded = !u->expanded; return 0;          // the info card, big (the grid hides)
     case SDLK_ESCAPE: case SDLK_BACKSPACE: case SDLK_g: case SDLK_TAB: return 1;
     case SDLK_UP: u->sel = u->sel > 0 ? u->sel - 1 : g->nch - 1; break;          // wraps around, top <-> bottom
     case SDLK_DOWN: u->sel = u->sel < g->nch - 1 ? u->sel + 1 : 0; break;
@@ -275,16 +280,21 @@ int gui_key(GuideUi* u, const GuideData* g, SDL_Keycode k, double now, char* tun
 
 int gui_click(GuideUi* u, const GuideData* g, float x, float y, double now, char* tune_id, size_t n) {
     gui_touch(u);
-    for (int i = 0; i < 5 && !g_tv; i++) {
+    for (int i = 0; i < 6 && !g_tv; i++) {
         const SDL_FRect* r = &act_hit[i];
         if (r->w > 0 && x >= r->x && x < r->x + r->w && y >= r->y && y < r->y + r->h) {
             if (i == 0 && g->nch) { snprintf(tune_id, n, "%s", g->ch[u->sel].id); return 2; }
             if (i == 1) return 3;
             if (i == 3) return 4;
-            if (i == 4) return 1;
+            if (i == 4) { u->expanded = !u->expanded; return 0; }
+            if (i == 5) { if (u->expanded) { u->expanded = false; return 0; } return 1; }
             return 0;
         }
     }
+    if (!g_tv && info_hit.w > 0 && x >= info_hit.x && x < info_hit.x + info_hit.w && y >= info_hit.y && y < info_hit.y + info_hit.h) {
+        u->expanded = !u->expanded; return 0;                     // (a tap on the card: bigger / back)
+    }
+    if (u->expanded) return 0;
     if (!g_tv && x >= PIP_X && x < PIP_X + PIP_W && y >= PIP_Y && y < PIP_Y + PIP_H) return 1;   // the TV: back to full screen
     if (!g->nch || y < ROWS_Y || y >= ROWS_Y + ROWS * PITCH) return 0;
     int ch = (int)floorf((y - ROWS_Y + u->view) / PITCH);
@@ -338,22 +348,65 @@ static void build_ticker(const GuideData* g, double now) {
     snprintf(ticker[ticker_n++], sizeof(ticker[0]), "Watch on the web at spelunkr.tv \xC2\xB7 ");
 }
 
+// Wrapped text in a box that rolls slowly upward when it doesn't fit (pauses at the top and
+// the bottom, then starts over), like a station's text crawl. Wrapping is cached per text.
+static void draw_scroll_text(FontId f, int px, float x, float y, float w, float h, float lh, Rgba c, const char* s) {
+    static char key[700]; static float key_w; static int key_px;
+    static char lines[48][200]; static int nl;
+    static uint64_t t0;
+    if (!s) s = "";
+    if (strncmp(key, s, sizeof(key) - 1) || key_w != w || key_px != px) {     // (re)wrap
+        snprintf(key, sizeof(key), "%s", s); key_w = w; key_px = px; nl = 0; t0 = SDL_GetTicks64();
+        char buf[700]; snprintf(buf, sizeof(buf), "%s", s);
+        float spw = ui_text_width(f, px, " "), lw = 0;
+        char line[200] = ""; char* save = NULL;
+        for (char* word = strtok_r(buf, " ", &save); word && nl < 48; word = strtok_r(NULL, " ", &save)) {
+            float ww = ui_text_width(f, px, word);
+            if (line[0] && lw + spw + ww > w) { snprintf(lines[nl++], sizeof(lines[0]), "%s", line); line[0] = 0; lw = 0; }
+            size_t k = strlen(line);
+            if (k + strlen(word) + 2 < sizeof(line)) { if (k) line[k++] = ' '; strcpy(line + k, word); }
+            lw += (k ? spw : 0) + ww;
+        }
+        if (line[0] && nl < 48) snprintf(lines[nl++], sizeof(lines[0]), "%s", line);
+    }
+    float total = nl * lh, over = total - h;
+    float off = 0;
+    if (over > 0) {
+        const float PAUSE = 3500, SPEED = 0.018f;                 // ms at each end, px per ms
+        float run = over / SPEED, cycle = PAUSE + run + PAUSE;
+        float ph = fmodf((float)(SDL_GetTicks64() - t0), cycle);
+        off = ph < PAUSE ? 0 : ph < PAUSE + run ? (ph - PAUSE) * SPEED : over;
+    }
+    ui_clip(x, y, w + 4, h);
+    for (int i = 0; i < nl; i++) {
+        float ly = y + i * lh - off;
+        if (ly + lh < y || ly > y + h) continue;
+        ui_text(f, px, x, ly, c, ALIGN_LEFT, lines[i]);
+    }
+    ui_unclip();
+    if (over > 0 && off < over - 1) ui_grad_v(x, y + h - 14, w + 4, 14, rgba(C_INK, 0), rgba(C_INK, 150));   // (more below)
+}
+
 static void draw_info(const GuideUi* u, const GuideData* g, double now) {
-    float x = INFO_X, y = PIP_Y, w = INFO_W, h = PIP_H;
-    ui_round_rect(x, y, w, h, 20, rgba(C_INK, 160));
+    bool big = u->expanded;
+    float x = INFO_X, y = PIP_Y, w = INFO_W, h = big ? TICK_Y - PIP_Y - 18 : PIP_H;
+    ui_round_rect(x, y, w, h, 20, rgba(C_INK, big ? 215 : 160));
     ui_round_outline(x, y, w, h, 20, 1, rgba(0xFFFFFF, 22));
+    // Day and clock tucked into the top, so the show's description gets the room (Switch 12-11)
     char day[40], clk[16];
     fmt_day(day, sizeof(day), now);
     fmt_time(clk, sizeof(clk), now, false);
-    ui_text(FONT_UI_BOLD, 13, x + 30, y + 30, rgba(C_DIM, 255), ALIGN_LEFT, day);
-    ui_text_glow(FONT_VCR, 56, x + w - 30, y + 12, rgba(C_GOLD, 255), rgba(0x403000, 90), ALIGN_RIGHT, clk);
+    ui_text(FONT_UI_BOLD, 13, x + 26, y + 16, rgba(C_DIM, 255), ALIGN_LEFT, day);
+    ui_text_glow(FONT_VCR, 44, x + w - 26, y + 4, rgba(C_GOLD, 255), rgba(0x403000, 90), ALIGN_RIGHT, clk);
+    for (int i = 0; i < 6; i++) act_hit[i].w = 0;
     if (!g->nch) return;
     const GuideChannel* c = &g->ch[u->sel];
     const GuideEntry* e = guide_entry_at(g, u->sel, u->sel_t);
     char d[8]; dial2(d, sizeof(d), c->dial);
-    float ty = y + 70;
-    int lines = wrap_left(FONT_UI_BOLD, 28, x + 30, ty, w - 60, 34, 2, rgba(C_TEXT, 255), e ? e->title : c->name);
-    ty += lines * 34 + 8;
+    float ty = y + 40;
+    int tpx = big ? 30 : 26, tlh = big ? 34 : 30;
+    int lines = wrap_left(FONT_UI_BOLD, tpx, x + 26, ty, w - 52, (float)tlh, 2, rgba(C_TEXT, 255), e ? e->title : c->name);
+    ty += lines * tlh + 4;
     char meta[300];
     if (e) {
         char a[16], b[16];
@@ -362,8 +415,10 @@ static void draw_info(const GuideUi* u, const GuideData* g, double now) {
         snprintf(meta, sizeof(meta), "%s%s%s%s%s%s \xC2\xB7 %s \xE2\x80\x93 %s", c->dial[0] ? "CH " : "", c->dial[0] ? d : "", c->dial[0] ? " \xC2\xB7 " : "", c->name, e->year[0] ? " \xC2\xB7 " : "", e->year, a, b);
     } else if (c->dial[0]) snprintf(meta, sizeof(meta), "CH %s \xC2\xB7 %s", d, c->name);
     else snprintf(meta, sizeof(meta), "%s", c->name);
-    ui_text_fit(FONT_UI, 15, x + 30, ty, rgba(C_DIM, 255), ALIGN_LEFT, w - 60, meta);
-    ty += 30;
+    if (c->watching > 0 && strlen(meta) < sizeof(meta) - 40)        // spelunkr.tv's live.json
+        snprintf(meta + strlen(meta), sizeof(meta) - strlen(meta), " \xC2\xB7 %d watching", c->watching);
+    ui_text_fit(FONT_UI, 15, x + 26, ty, rgba(C_DIM, 255), ALIGN_LEFT, w - 52, meta);
+    ty += 24;
     // When: on now (time left) or starting later
     if (e) {
         char when[64];
@@ -382,36 +437,72 @@ static void draw_info(const GuideUi* u, const GuideData* g, double now) {
             else { char hm[16]; fmt_time(hm, sizeof(hm), e->start_ms, true); snprintf(when, sizeof(when), "STARTS AT %s", hm); }
             bg = rgba(C_ROW, 255);
         }
-        float bw = ui_text_width(FONT_MONO, 14, when) + 20;
-        ui_round_rect(x + 30, ty, bw, 24, 6, bg);
-        ui_text(FONT_MONO, 14, x + 40, ty + 3, rgba(0xFFFFFF, 255), ALIGN_LEFT, when);
+        float bw = ui_text_width(FONT_MONO, 13, when) + 18;
+        ui_round_rect(x + 26, ty, bw, 22, 6, bg);
+        ui_text(FONT_MONO, 13, x + 35, ty + 3, rgba(0xFFFFFF, 255), ALIGN_LEFT, when);
         if (fav_is(e->title)) {
             const char* fv = "\xE2\x98\x85 FAVORITE";
-            float fw = ui_text_width(FONT_UI_BOLD, 13, fv) + 20;
-            ui_round_rect(x + 30 + bw + 8, ty, fw, 24, 6, rgba(C_GOLD, 255));
-            ui_text(FONT_UI_BOLD, 13, x + 40 + bw + 8, ty + 4, rgba(C_INK, 255), ALIGN_LEFT, fv);
+            float fw = ui_text_width(FONT_UI_BOLD, 12, fv) + 18;
+            ui_round_rect(x + 26 + bw + 8, ty, fw, 22, 6, rgba(C_GOLD, 255));
+            ui_text(FONT_UI_BOLD, 12, x + 35 + bw + 8, ty + 4, rgba(C_INK, 255), ALIGN_LEFT, fv);
         }
-        ty += 38;
+        ty += 32;
     }
-    // Actions along the bottom; the description gets the lines that fit above them (a two-line
-    // title used to push its third line under the buttons).
-    float ax = x + 30, ay = y + h - 46;
-    int dl = (int)((ay - 10 - ty) / 22);
-    if (dl > 3) dl = 3;
-    if (dl > 0) wrap_left(FONT_UI, 15, x + 30, ty, w - 60, 22, dl, rgba(0xC9CFE6, 255), c->desc);
+    // Actions along the bottom, centred and low; the description gets everything between and
+    // rolls up slowly when it's longer than that.
+    float ay = y + h - 36;
+    // About the show (Wikipedia, else the tape's archive.org description; 3DS parity), else
+    // the channel's own line while it's looked up or when nothing is found.
+    const char* about = e && gui_facts ? gui_facts(e->title, e->year) : NULL;
+    const char* text = about && about[0] ? about : c->desc;
+    int dpx = big ? 20 : 15; float dlh = big ? 29 : 21;
+    if (ay - 8 - ty > dlh) draw_scroll_text(FONT_UI, dpx, x + 26, ty, w - 52, ay - 8 - ty, dlh, rgba(0xC9CFE6, 255), text);
+    char more[24]; snprintf(more, sizeof(more), "%s", in_pad_mode() ? in_button_label(IN_BTN_ZR) : "I");
     struct { const char* k; const char* t; bool on; } A[] = {
         { in_nav_label(2), "Watch", true }, { in_label(A_FAVORITE), "\xE2\x98\x85 Menu", false },
         { "\xE2\x86\x90\xE2\x86\x92", "Time", false }, { in_label(A_SPELUNK), "Spelunk", false },
-        { in_nav_label(3), "Back", false },
+        { more, big ? "Less" : "More", false }, { in_nav_label(3), "Back", false },
     };
-    for (int i = 0; i < 5; i++) {
-        char lab[64]; snprintf(lab, sizeof(lab), "%s  %s", A[i].k, A[i].t);
-        float bw = ui_text_width(FONT_UI_BOLD, 14, lab) + 26;
-        ui_round_rect(ax, ay, bw, 32, 10, A[i].on ? rgba(C_GOLD, 255) : rgba(0xFFFFFF, 20));
-        ui_text(FONT_UI_BOLD, 14, ax + 13, ay + 7, A[i].on ? rgba(C_INK, 255) : rgba(C_TEXT, 255), ALIGN_LEFT, lab);
-        act_hit[i] = (SDL_FRect){ ax, ay, bw, 32 };
-        ax += bw + 10;
+    char lab[6][64]; float bwv[6], tot = 0;
+    for (int i = 0; i < 6; i++) {
+        snprintf(lab[i], sizeof(lab[0]), "%s  %s", A[i].k, A[i].t);
+        bwv[i] = ui_text_width(FONT_UI_BOLD, 13, lab[i]) + 18;
+        tot += bwv[i] + (i ? 6 : 0);
     }
+    float ax = x + (w - tot) / 2;
+    if (ax < x + 10) ax = x + 10;
+    for (int i = 0; i < 6; i++) {
+        ui_round_rect(ax, ay, bwv[i], 26, 8, A[i].on ? rgba(C_GOLD, 255) : rgba(0xFFFFFF, 20));
+        ui_text(FONT_UI_BOLD, 13, ax + 9, ay + 5, A[i].on ? rgba(C_INK, 255) : rgba(C_TEXT, 255), ALIGN_LEFT, lab[i]);
+        act_hit[i] = (SDL_FRect){ ax, ay, bwv[i], 26 };
+        ax += bwv[i] + 6;
+    }
+    info_hit = (SDL_FRect){ x, y, w, ay - 4 - y };
+}
+
+// Expanded info: under the TV, what's on later on that channel.
+static void draw_later(const GuideUi* u, const GuideData* g, double now) {
+    float x = PIP_X, y = PIP_Y + PIP_H + 22, w = PIP_W, h = TICK_Y - 18 - y;
+    ui_round_rect(x, y, w, h, 18, rgba(C_INK, 170));
+    ui_round_outline(x, y, w, h, 18, 1, rgba(0xFFFFFF, 22));
+    if (!g->nch) return;
+    const GuideChannel* c = &g->ch[u->sel];
+    char hd[120]; snprintf(hd, sizeof(hd), "LATER ON %s", c->name);
+    for (char* q = hd; *q; q++) if (*q >= 'a' && *q <= 'z') *q -= 32;
+    ui_text_fit(FONT_MONO, 15, x + 22, y + 14, rgba(C_GOLD, 255), ALIGN_LEFT, w - 44, hd);
+    const GuideEntry* e = guide_entry_at(g, u->sel, u->sel_t);
+    double t = e ? e->start_ms : u->sel_t;
+    for (int i = 0; i < 6; i++) {
+        const GuideEntry* nx = guide_next_after(g, u->sel, t);
+        if (!nx) break;
+        t = nx->start_ms;
+        char hm[16]; fmt_time(hm, sizeof(hm), nx->start_ms, true);
+        float ry = y + 46 + i * 36;
+        if (ry + 30 > y + h) break;
+        ui_text(FONT_MONO, 15, x + 22, ry + 4, rgba(C_DIM, 255), ALIGN_LEFT, hm);
+        ui_text_fit(FONT_UI_BOLD, 17, x + 130, ry + 2, rgba(C_TEXT, 240), ALIGN_LEFT, w - 152, nx->title);
+    }
+    (void)now;
 }
 
 static void draw_grid(const GuideUi* u, const GuideData* g, const char* tuned_id, double now) {
@@ -448,10 +539,15 @@ static void draw_grid(const GuideUi* u, const GuideData* g, const char* tuned_id
         float bw = d[2] ? 64 : 52;
         ui_round_rect(CH_X + 6, y + 5, bw, ROW_H - 10, 9, col);
         ui_text(FONT_VCR, 30, CH_X + 6 + bw / 2, y + 7, ui_text_on(col), ALIGN_CENTER, d);
+        float vw = 0;                                             // viewers on spelunkr.tv now, dim at the right
+        if (c->watching > 0) {
+            char vc[16]; snprintf(vc, sizeof(vc), "%d", c->watching);
+            vw = ui_text(FONT_MONO, 12, CH_X + CH_W - 18, y + 15, rgba(C_DIM, 230), ALIGN_RIGHT, vc) + 8;
+        }
         if (gui_fav_channel && gui_fav_channel(c->id)) {
             ui_text(FONT_UI_BOLD, 15, CH_X + 18 + bw, y + 12, rgba(C_GOLD, 255), ALIGN_LEFT, "\xE2\x98\x85");
-            ui_text_fit(FONT_UI_BOLD, 15, CH_X + 38 + bw, y + 13, rgba(C_TEXT, 255), ALIGN_LEFT, CH_W - bw - 48, c->name);
-        } else ui_text_fit(FONT_UI_BOLD, 15, CH_X + 18 + bw, y + 13, rgba(C_TEXT, 255), ALIGN_LEFT, CH_W - bw - 28, c->name);
+            ui_text_fit(FONT_UI_BOLD, 15, CH_X + 38 + bw, y + 13, rgba(C_TEXT, 255), ALIGN_LEFT, CH_W - bw - 48 - vw, c->name);
+        } else ui_text_fit(FONT_UI_BOLD, 15, CH_X + 18 + bw, y + 13, rgba(C_TEXT, 255), ALIGN_LEFT, CH_W - bw - 28 - vw, c->name);
         if (tuned) ui_round_rect(CH_X + CH_W - 10, y + ROW_H / 2 - 4, 8, 8, 4, rgba(0xFF5A5A, 255));   // watching now
         // Programme cells
         int drawn = 0;
@@ -555,9 +651,10 @@ void gui_draw(GuideUi* u, const GuideData* g, const char* tuned_id, double now, 
     }
     gui_dbg_ms[0] = ms_since(&tk);
     draw_info(u, g, now);
+    if (u->expanded) draw_later(u, g, now);
     gui_dbg_ms[1] = ms_since(&tk);
     }
-    draw_grid(u, g, tuned_id, now);
+    if (!u->expanded || g_tv) draw_grid(u, g, tuned_id, now);
     gui_dbg_ms[2] = ms_since(&tk);
     draw_ticker(g, now);
     gui_dbg_ms[3] = ms_since(&tk);

@@ -17,7 +17,7 @@ OUT     := build-switch
 
 APP_TITLE   := SPELUNKR (unofficial)
 APP_AUTHOR  := TheLogicalShaman - fan app for spelunkr.tv
-APP_VERSION ?= 1.0.1
+APP_VERSION ?= 1.1.0
 
 LIBNX    := $(DEVKITPRO)/libnx
 PORTLIBS := $(DEVKITPRO)/portlibs/switch
@@ -36,7 +36,7 @@ CORE_SRC := $(CORE)/tuner.c $(CORE)/spelunkr.c $(CORE)/http_curl.c $(CORE)/mp4de
             $(CORE)/log.c $(CORE)/audio.c $(CORE)/muzak.c $(CORE)/h264poc.c
 QJS_SRC  := $(QJS)/quickjs.c $(QJS)/libregexp.c $(QJS)/libunicode.c $(QJS)/dtoa.c $(wildcard $(QJS)/cutils.c)
 FAAD_SRC := $(wildcard $(FAAD)/libfaad/*.c)
-APP_SRC  := src/main.c src/dplayer.c src/ui.c src/guide.c src/guide_ui.c src/input.c src/favorites.c src/social.c src/sfx.c src/subs.c src/profiles.c src/views.c src/media.c src/mine.c src/link_host.c src/platform_switch.c
+APP_SRC  := src/main.c src/dplayer.c src/ui.c src/guide.c src/guide_ui.c src/input.c src/favorites.c src/social.c src/sfx.c src/subs.c src/profiles.c src/views.c src/media.c src/mine.c src/link_host.c src/extras.c src/pip.c src/hwdec.c src/platform_switch.c
 SRC      := $(APP_SRC) $(CORE_SRC) $(QJS_SRC) $(FAAD_SRC)
 OBJ      := $(patsubst %.c,$(OUT)/obj/%.o,$(subst ../,up/,$(SRC)))
 
@@ -45,7 +45,7 @@ CFLAGS  := -O2 -g -ffunction-sections $(ARCH) -D__SWITCH__ -DAUDIO_OUT_RATE=4800
            -include ../3ds/source/compat/newlib_compat.h \
            -I$(CORE) -I$(QJS) -I$(FAAD)/include -I$(FAAD)/libfaad -Isrc -I$(LIBNX)/include -I$(PORTLIBS)/include \
            -DHAVE_STDINT_H -DHAVE_STRING_H -DHAVE_INTTYPES_H -DHAVE_MEMCPY -DPACKAGE_VERSION=\"2.11.4\" \
-           -DBUILD_ID=\"$(BUILD_ID)\" -DSPK_USER_AGENT="\"$(UA)\"" -DPLATFORM_NAME=\"Switch\" \
+           -DBUILD_ID=\"$(BUILD_ID)\" -DAPP_VERSION=\"$(APP_VERSION)\" -DSPK_USER_AGENT="\"$(UA)\"" -DPLATFORM_NAME=\"Switch\" \
            $(shell $(PKGCONF) --cflags $(PKGS))
 LDFLAGS := -specs=$(LIBNX)/switch.specs -g $(ARCH) -Wl,-Map,$(OUT)/spelunkr.map -L$(LIBNX)/lib -L$(PORTLIBS)/lib
 LIBS    := $(shell $(PKGCONF) --libs --static $(PKGS)) -lnx -lm

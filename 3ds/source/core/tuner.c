@@ -174,9 +174,158 @@ static void ixc_forget(IxCache* ix, int net_fail) {   // the open failed: don't 
     free(ix);
 }
 
+// ------------------------------------------------------------------ smaller copies
+// A tape too big for this player (or bigger than it would like) often has smaller copies
+// on archive.org: the item's own derivatives (name.ia.mp4, name_512kb.mp4, ...), listed in
+// the item's metadata with "original" naming the file they were made from. Same tape, same
+// length, so the schedule's times still line up. One metadata request per big tape,
+// remembered for the session (archive.org isn't asked twice about the same file).
+
+#define SMALL_CACHE 24
+static struct { char url[700]; char alt[700]; } small_cache[SMALL_CACHE];
+static int small_next;
+
+static void small_forget(const char* url) {        // (its copy failed: don't offer it again)
+    for (int i = 0; i < SMALL_CACHE; i++) if (!strcmp(small_cache[i].url, url)) small_cache[i].alt[0] = 0;
+}
+static void pct_decode(const char* in, size_t n, char* out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; i < n && o + 1 < cap; i++) {
+        int h1, h2;
+        if (in[i] == '%' && i + 2 < n && sscanf(in + i + 1, "%1x%1x", &h1, &h2) == 2) { out[o++] = (char)(h1 * 16 + h2); i += 2; }
+        else out[o++] = in[i];
+    }
+    out[o] = 0;
+}
+static void pct_encode(const char* in, char* out, size_t cap) {
+    static const char* hex = "0123456789ABCDEF";
+    size_t o = 0;
+    for (const unsigned char* p = (const unsigned char*)in; *p && o + 4 < cap; p++) {
+        if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || strchr("-_.~/", *p)) out[o++] = (char)*p;
+        else { out[o++] = '%'; out[o++] = hex[*p >> 4]; out[o++] = hex[*p & 15]; }
+    }
+    out[o] = 0;
+}
+// A string value from one file entry of archive.org's metadata ({"name":"...","width":"640",...}).
+static int meta_str(const char* e, const char* end, const char* key, char* out, size_t cap) {
+    char k[40]; snprintf(k, sizeof(k), "\"%s\"", key);
+    size_t kl = strlen(k);
+    for (const char* p = e; p + kl < end; p++) {
+        if (memcmp(p, k, kl)) continue;
+        const char* q = p + kl;
+        while (q < end && (*q == ' ' || *q == ':')) q++;
+        if (q >= end) return 0;
+        size_t o = 0;
+        if (*q == '"') {
+            for (q++; q < end && *q != '"'; q++) {
+                char c = *q;
+                if (c == '\\' && q + 1 < end) {
+                    q++;
+                    if (*q == 'u' && q + 4 < end) { unsigned v = 0; sscanf(q + 1, "%4x", &v); q += 4; c = v < 0x80 ? (char)v : '?'; }
+                    else c = *q == 'n' ? '\n' : *q == 't' ? '\t' : *q;
+                }
+                if (o + 1 < cap) out[o++] = c;
+            }
+        } else {
+            while (q < end && *q != ',' && *q != '}' && o + 1 < cap) out[o++] = *q++;
+        }
+        out[o] = 0;
+        return 1;
+    }
+    return 0;
+}
+static int ends_with_ci(const char* s, const char* suf) {
+    size_t a = strlen(s), b = strlen(suf);
+    if (a < b) return 0;
+    for (size_t i = 0; i < b; i++) { char x = s[a - b + i], y = suf[i]; if (x >= 'A' && x <= 'Z') x += 32; if (x != y) return 0; }
+    return 1;
+}
+
+// Finds a smaller H.264 copy of src_url's file that fits lw x lh. 1 = found (alt filled).
+static int find_smaller_copy(Http* http, const TunerConfig* cfg, const char* src_url, unsigned cw, unsigned ch,
+                             double dur_s, unsigned lw, unsigned lh, char* alt, size_t alt_n) {
+    for (int i = 0; i < SMALL_CACHE; i++)
+        if (small_cache[i].url[0] && !strcmp(small_cache[i].url, src_url)) {
+            if (!small_cache[i].alt[0]) { log_printf("tape: no smaller copy (asked before)"); return 0; }
+            snprintf(alt, alt_n, "%s", small_cache[i].alt);
+            return 1;
+        }
+    // https://archive.org/download/<item>/<file path>  ->  https://archive.org/metadata/<item>/files
+    const char* d = strstr(src_url, "/download/");
+    if (!d) { log_printf("tape: no smaller copy (not an archive.org download link)"); return 0; }
+    const char* item = d + 10;
+    const char* slash = strchr(item, '/');
+    if (!slash || slash == item) return 0;
+    const char* q = strchr(slash, '?');
+    size_t flen = q ? (size_t)(q - slash - 1) : strlen(slash + 1);
+    char file[400], meta[800], murl[800];
+    pct_decode(slash + 1, flen, file, sizeof(file));
+    snprintf(meta, sizeof(meta), "%.*s/metadata/%.*s/files", (int)(d - src_url), src_url, (int)(slash - item), item);
+    rewrite(cfg, meta, murl, sizeof(murl));
+    char* body = NULL; size_t len = 0;
+    int64_t t0 = cfg && cfg->now_ms ? cfg->now_ms() : 0;
+    int rc = http_get(http, murl, &body, &len, 4u << 20);
+    int slot = small_next++ % SMALL_CACHE;
+    snprintf(small_cache[slot].url, sizeof(small_cache[slot].url), "%s", src_url);
+    small_cache[slot].alt[0] = 0;
+    if (rc < 200 || rc > 299 || !body) {
+        log_printf("tape: couldn't ask archive.org for a smaller copy (HTTP %d %s)", rc, rc < 0 ? http_error(http) : "");
+        if (rc < 0) small_cache[slot].url[0] = 0;  // (a network failure: ask again next time)
+        free(body);
+        return 0;
+    }
+    // Our own file's length (to match copies against), when listed.
+    double own_len = dur_s;
+    char best[400] = ""; unsigned best_area = 0; int best_known = 0;
+    const char* end = body + len;
+    const char* p = strchr(body, '[');
+    while (p && p < end) {
+        const char* e = strchr(p, '{');
+        if (!e) break;
+        int depth = 0, instr = 0; const char* x = e;
+        for (; x < end; x++) {                      // the end of this entry (strings may hold braces)
+            if (instr) { if (*x == '\\') x++; else if (*x == '"') instr = 0; continue; }
+            if (*x == '"') instr = 1; else if (*x == '{') depth++; else if (*x == '}' && --depth == 0) break;
+        }
+        if (x >= end) break;
+        char name[400], orig[400] = "", fmt[80] = "", w[16] = "", h[16] = "", ln[32] = "";
+        if (meta_str(e, x, "name", name, sizeof(name))) {
+            meta_str(e, x, "original", orig, sizeof(orig));
+            meta_str(e, x, "format", fmt, sizeof(fmt));
+            meta_str(e, x, "width", w, sizeof(w));
+            meta_str(e, x, "height", h, sizeof(h));
+            meta_str(e, x, "length", ln, sizeof(ln));
+            if (!strcmp(name, file)) { double l = atof(ln); if (l > 0) own_len = l; }
+            else if (!strcmp(orig, file) && ends_with_ci(name, ".mp4")) {
+                unsigned W = (unsigned)atoi(w), H = (unsigned)atoi(h);
+                int known = W && H;
+                // Sizes not listed: archive.org's own H.264 derivatives are small (<=480 lines).
+                if (!known) { W = ends_with_ci(name, "_512kb.mp4") ? 320 : 640; H = ends_with_ci(name, "_512kb.mp4") ? 240 : 480; }
+                double l = atof(ln);
+                int len_ok = !(l > 0 && own_len > 0) || fabs(l - own_len) <= 3 + own_len * 0.01;
+                if (W <= lw && H <= lh && W * H < cw * ch && len_ok &&
+                    (W * H > best_area || (W * H == best_area && known > best_known))) {
+                    snprintf(best, sizeof(best), "%s", name); best_area = W * H; best_known = known;
+                }
+                log_printf("tape: copy %.80s (%s, %s) %ux%u%s%s", name, fmt[0] ? fmt : "?", known ? "listed size" : "size not listed",
+                           W, H, len_ok ? "" : ", different length", W <= lw && H <= lh ? "" : ", too big too");
+            }
+        }
+        p = x + 1;
+    }
+    free(body);
+    if (!best[0]) { log_printf("tape: no smaller copy on archive.org (%d ms)", cfg && cfg->now_ms ? (int)(cfg->now_ms() - t0) : 0); return 0; }
+    char enc[700];
+    pct_encode(best, enc, sizeof(enc));
+    snprintf(alt, alt_n, "%.*s%s", (int)(slash + 1 - src_url), src_url, enc);
+    snprintf(small_cache[slot].alt, sizeof(small_cache[slot].alt), "%s", alt);
+    log_printf("tape: smaller copy %.120s (%d ms)", best, cfg && cfg->now_ms ? (int)(cfg->now_ms() - t0) : 0);
+    return 1;
+}
+
 // Returns 1 if the tape stopped early because of a network/read failure,
 // 2 if the storage server is far too slow (caller may switch to the mirror).
-static int play_tape(Run* r, Http* http, const TunerConfig* cfg, const char* src_url, double seek, double dur_ms) {
+static int play_tape_d(Run* r, Http* http, const TunerConfig* cfg, const char* src_url, double seek, double dur_ms, int depth) {
     TunerSink* k = r->sink;
     char url[700], final[700];
     rewrite(cfg, src_url, url, sizeof(url));
@@ -248,19 +397,45 @@ static int play_tape(Run* r, Http* http, const TunerConfig* cfg, const char* src
         log_printf("tape: coded %ux%u, displayed as %ux%u", (unsigned)cw, (unsigned)ch, (unsigned)in->width, (unsigned)in->height);
     // The 3DS hardware decoder handles 8-bit 4:2:0 Baseline/Main/Extended/High. Other
     // variants (10-bit, 4:2:2, 4:4:4) can crash the system's decoder service, so
-    // those tapes play sound only.
+    // those tapes play sound only. Interlaced (field-coded) H.264 too where the
+    // player says so (3DS: the decoder makes about half the frames and they come
+    // out green - CH FINAL FRONTIER's Star Trek Saga tape, same on two consoles).
+    int interlace_bad = in->sps && !in->h264_progressive && cfg && cfg->progressive_only;
     int prof = in->h264_profile;
     int format_ok = !in->sps || ((prof == 66 || prof == 77 || prof == 88 || prof == 100) &&
-                                 in->h264_chroma == 1 && in->h264_bitdepth == 8);
+                                 in->h264_chroma == 1 && in->h264_bitdepth == 8 && !interlace_bad);
     if (in->sps)
         log_printf("tape: H.264 profile %d, chroma %s, %d-bit, %s%s", prof,
                    in->h264_chroma == 1 ? "4:2:0" : in->h264_chroma == 2 ? "4:2:2" : in->h264_chroma == 3 ? "4:4:4" : "mono",
                    in->h264_bitdepth, in->h264_progressive ? "progressive" : "interlaced", format_ok ? "" : " - not playable on the 3DS decoder");
     int video_ok = in->has_video && in->sps && in->pps && in->video_fourcc == 0x61766331u /* avc1 */ && format_ok &&
                    (!cfg || !cfg->max_width || (cw <= cfg->max_width && ch <= cfg->max_height));
+    {   // Too big here (or bigger than this player likes): a smaller copy of the same tape?
+        int avc = in->has_video && in->sps && in->pps && in->video_fourcc == 0x61766331u && format_ok;
+        int over_max = cfg && cfg->max_width && (cw > cfg->max_width || ch > cfg->max_height);
+        int over_soft = cfg && cfg->soft_width && (cw > cfg->soft_width || ch > cfg->soft_height);
+        if (avc && depth == 0 && (over_max || over_soft) && !stopped(r)) {
+            unsigned lw = over_soft ? cfg->soft_width : cfg->max_width, lh = over_soft ? cfg->soft_height : cfg->max_height;
+            log_printf("tape: %ux%u is over %ux%u here - looking for a smaller copy", (unsigned)cw, (unsigned)ch, lw, lh);
+            char alt[700];
+            if (find_smaller_copy(http, cfg, src_url, cw, ch, in->duration, lw, lh, alt, sizeof(alt)) && !stopped(r)) {
+                mp4_close(m);
+                uint64_t e0 = r->emitted;
+                int rr = play_tape_d(r, http, cfg, alt, seek, dur_ms, 1);
+                if (rr == 1 && r->emitted == e0 && !stopped(r)) {   // the copy wouldn't open: the original after all
+                    log_printf("tape: the smaller copy didn't play - the original instead");
+                    small_forget(src_url);
+                    r->gone = 0;
+                    return play_tape_d(r, http, cfg, src_url, seek, dur_ms, 1);
+                }
+                return rr;
+            }
+        }
+    }
     if (in->has_video && !video_ok) {
         log_printf("tape: video %ux%u over the %ux%u limit (or not H.264) - audio only", (unsigned)cw, (unsigned)ch, cfg ? cfg->max_width : 0, cfg ? cfg->max_height : 0);
         k->message(k->user, format_ok ? "This tape's video is too big for the 3DS - sound only."
+                          : interlace_bad ? "This tape's video is interlaced - the 3DS can't show it, so sound only."
                                       : "This tape's video format can't play on the 3DS - sound only.");
     }
     if (k->stats) k->stats(k->user, 0, in->width, in->height, video_ok);
@@ -635,7 +810,7 @@ int tuner_run(Spelunkr* spk, Http* http, const TunerConfig* cfg, const char* cha
             g_long_sink = sink; g_long_noticed = &long_noticed;
             g_index_large = 0;                         // (set again once this tape's index is found)
             mp4_set_index_hook(long_tape_hook, NULL);
-            int failed = play_tape(&r, http, cfg, t->url, t->seek, dur);
+            int failed = play_tape_d(&r, http, cfg, t->url, t->seek, dur, 0);
             mp4_set_index_hook(NULL, NULL);
             // Gone from archive.org: "not found" here and (below) no other server has it.
             // Don't keep asking - say so and wait for the next program.

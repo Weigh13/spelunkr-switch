@@ -21,6 +21,7 @@ REAL = sys.argv[3] if len(sys.argv) > 3 else None
 BREAK_IN = float(os.environ.get('BREAK_IN', '15'))
 LONG = os.environ.get('LONG_SHOW') == '1'   # test-b opens with a 288-minute show that began 170 min ago
 DELAY = float(os.environ.get('FAKE_DELAY_MS', '0')) / 1000   # per tape request: archive.org-like round trips
+HD = os.environ.get('HD_TAPE') == '1'      # test-b plays tapeH.mp4 (1280x720) from an archive.org-style item with smaller copies
 BASE = f'http://127.0.0.1:{PORT}'
 T0 = (int(time.time() * 1000) // 60000) * 60000 - 30 * 60000      # schedule starts 30 min ago
 
@@ -53,6 +54,10 @@ def rows_for(ch):
             # A marathon that began almost 3 hours ago (like a 288-minute Gundam ZZ block).
             t = T0 + 30 * 60000 - 170 * 60000
             rows.append(tape('tapeB', 'tapeB.mp4', 'Mobile Suit Gundam ZZ, Part One', '1986', t, 288 * 60000)); t += 288 * 60000
+        elif HD:
+            r = tape('tapeH', 'tapeH.mp4', 'Big Picture', '1999', t, 120000)
+            r["tape"]["url"] = f"{BASE}/download/hd/tapeH.mp4"
+            rows.append(r); t += 120000
         else:
             rows.append(tape('tapeB', 'tapeB.mp4', 'Home Modems', '1986', t, 120000)); t += 120000
             rows.append(tape('tapeA', 'tapeA.mp4', 'Painting a Quiet Mountain Lake', '1987', t, 120000)); t += 120000
@@ -134,6 +139,9 @@ def build():
     FILES['/timetable.json'] = json.dumps(tt).encode()
     FILES['/lineup.json'] = json.dumps(LINEUP).encode()
 build_real() if REAL else build()
+# Viewers right now (spelunkr.tv's live.json): a few on every channel, so the guide shows counts.
+_lu = json.loads(FILES['/lineup.json'])
+FILES['/live.json'] = json.dumps({"byChannel": {c['id']: 3 + 7 * i for i, c in enumerate(_lu.get('channels', []))}}).encode()
 
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
@@ -178,6 +186,13 @@ class H(BaseHTTPRequestHandler):
         if p == '/metadata/test/files':                 # captions (SPK_CAPS_URL): tapeA has archive.org-style ASR captions
             files = [{"name": "tapeA.mp4"}, {"name": "tapeA.asr.srt"}, {"name": "tapeB.mp4"}]
             return self.send_body(200, json.dumps({"result": files}).encode(), 'application/json')
+        if p == '/metadata/hd/files':                   # smaller copies of tapeH (archive.org derivatives)
+            files = [{"name": "tapeH.mp4", "source": "original", "format": "MPEG4", "length": "150.00", "width": "1280", "height": "720"},
+                     {"name": "tapeH.ia.mp4", "source": "derivative", "format": "h.264 IA", "original": "tapeH.mp4", "length": "150.02", "width": "640", "height": "360"},
+                     {"name": "tapeH_512kb.mp4", "source": "derivative", "format": "512Kb MPEG4", "original": "tapeH.mp4", "length": "150.0"},
+                     {"name": "tapeH.thumbs/x.jpg", "source": "derivative", "format": "Thumbnail", "original": "tapeH.mp4"}]
+            return self.send_body(200, json.dumps({"result": files}).encode(), 'application/json')
+        if p.startswith('/download/hd/'): p = '/tapes/' + p[len('/download/hd/'):]
         if p == '/download/test/tapeA.asr.srt':
             cues = []
             for i in range(50):

@@ -24,6 +24,11 @@ static volatile int want_refresh;
 static GuideData* shared;                  // the latest snapshot (under lk)
 static volatile double offset_ms;          // spelunkr time - local unix time
 static char status[160];
+static volatile int net_state = -1;        // guide_online()
+static char seen_path[600];
+static char events[8][200]; static int ev_head, ev_n;   // (under lk)
+// Live viewer counts by channel id (live.json), kept apart from the snapshot so a rebuild keeps them.
+static struct { char id[48]; int n; } live[GUIDE_MAX_CHANNELS]; static int nlive;
 // A program in the guide looked up as a full tune (to keep it in one of my channels from the
 // guide): asked by the main thread, answered by the worker, which has the schedules' engine.
 static struct { volatile int state; char id[48]; double at; SpkTune t; } tq;   // state: 0 idle, 1 asked, 2 found, 3 failed
@@ -32,6 +37,87 @@ static struct { volatile int state; char id[48]; double at; SpkTune t; } tq;   /
 static int64_t unix_ms(void) { struct timespec ts; timespec_get(&ts, TIME_UTC); return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
 double guide_now_ms(void) { return (double)unix_ms() + offset_ms; }
 const char* guide_status(void) { return status; }
+
+int guide_online(void) { return net_state; }
+void guide_set_seen_file(const char* path) { snprintf(seen_path, sizeof(seen_path), "%s", path ? path : ""); }
+static void post_event(const char* s) {
+    SDL_LockMutex(lk);
+    if (ev_n < 8) { snprintf(events[(ev_head + ev_n) % 8], sizeof(events[0]), "%s", s); ev_n++; }
+    SDL_UnlockMutex(lk);
+}
+bool guide_take_event(char* out, size_t n) {
+    bool got = false;
+    SDL_LockMutex(lk);
+    if (ev_n) { snprintf(out, n, "%s", events[ev_head]); ev_head = (ev_head + 1) % 8; ev_n--; got = true; }
+    SDL_UnlockMutex(lk);
+    return got;
+}
+static void apply_live(GuideData* g) {
+    for (int i = 0; i < g->nch; i++) {
+        g->ch[i].watching = 0;
+        for (int k = 0; k < nlive; k++) if (!strcmp(live[k].id, g->ch[i].id)) { g->ch[i].watching = live[k].n; break; }
+    }
+}
+// New channels since last time (channels-seen file; the first run only records them).
+static void check_new_channels(const GuideData* g) {
+    if (!seen_path[0] || !g->nch) return;
+    FILE* f = fopen(seen_path, "rb");
+    bool first = !f;
+    static char known[8192]; size_t kl = 0;
+    if (f) { kl = fread(known, 1, sizeof(known) - 1, f); fclose(f); }
+    known[kl] = 0;
+    int added = 0;
+    for (int i = 0; i < g->nch; i++) {
+        const GuideChannel* c = &g->ch[i];
+        if (!strncmp(c->id, "my-", 3)) continue;                 // (my channels aren't news)
+        char needle[64]; snprintf(needle, sizeof(needle), "\n%s\n", c->id);
+        char hay[8200]; snprintf(hay, sizeof(hay), "\n%s", known);
+        if (strstr(hay, needle)) continue;
+        added++;
+        if (!first) {
+            char msg[200];
+            if (c->dial[0]) snprintf(msg, sizeof(msg), "NEW CHANNEL: CH %s %s has joined the lineup - tune in!", c->dial, c->name);
+            else snprintf(msg, sizeof(msg), "NEW CHANNEL: %s has joined the lineup - tune in!", c->name);
+            post_event(msg);
+        }
+    }
+    if (!added) return;
+    log_printf("channels: %d new%s", added, first ? " (first run: noted, not announced)" : "");
+    f = fopen(seen_path, "wb");
+    if (!f) return;
+    for (int i = 0; i < g->nch; i++) if (strncmp(g->ch[i].id, "my-", 3)) fprintf(f, "%s\n", g->ch[i].id);
+    fclose(f);
+}
+// data.spelunkr.tv/live.json -> viewer counts; also our view of the network.
+static void fetch_live(Http* h, Engine* js, GuideData* g, uint32_t* version) {
+    static int fails;
+    char url[300], *body = NULL; size_t len = 0;
+    snprintf(url, sizeof(url), "%slive.json", s_data);
+    int st = http_get(h, url, &body, &len, 1u << 20);
+    if (st >= 200 && st < 300 && body) {
+        char* lines = engine_call(js, "liveLines", "s", body);
+        if (lines) {
+            nlive = 0;
+            char* save = NULL;
+            for (char* l = strtok_r(lines, "\n", &save); l && nlive < GUIDE_MAX_CHANNELS; l = strtok_r(NULL, "\n", &save)) {
+                char* tab = strchr(l, '\t'); if (!tab) continue;
+                *tab = 0;
+                snprintf(live[nlive].id, sizeof(live[0].id), "%s", l); live[nlive].n = atoi(tab + 1); nlive++;
+            }
+            free(lines);
+            if (g->nch) {
+                apply_live(g);
+                g->version = ++*version;
+                SDL_LockMutex(lk); memcpy(shared, g, sizeof(GuideData)); SDL_UnlockMutex(lk);
+            }
+        }
+        if (net_state != 1) log_printf("net: online (live.json HTTP %d)", st);
+        net_state = 1; fails = 0;
+    } else if (st <= 0) {                                         // no answer at all: maybe offline
+        if (++fails >= 2 && net_state != 0) { net_state = 0; log_printf("net: offline (live.json: %s)", http_error(h)); }
+    }
+    free(body);
+}
 
 static void set_status(const char* s) { SDL_LockMutex(lk); snprintf(status, sizeof(status), "%s", s); SDL_UnlockMutex(lk); }
 
@@ -144,7 +230,7 @@ static int worker(void* arg) {
     Spelunkr* spk = (h && js && !engine_failed(js)) ? spk_new(h, js, s_data, s_fallback, s_cache[0] ? s_cache : NULL, unix_ms) : NULL;
     if (h) http_set_cancel(h, &quit);
     if (!spk) { log_printf("guide: couldn't start (%s)", js ? engine_error(js) : "no engine"); set_status("The guide couldn't start."); }
-    GuideData* g = malloc(sizeof(GuideData));
+    GuideData* g = calloc(1, sizeof(GuideData));
     uint32_t version = 0, mine_v = 0;
     uint64_t next = 0;
     int fails = 0;                                         // lineup loads failed in a row
@@ -184,6 +270,8 @@ static int worker(void* arg) {
                 free(paths);
                 engine_gc(js);
                 build_snapshot(spk, js, g, now);
+                apply_live(g);
+                check_new_channels(g);
                 g->version = ++version;
                 SDL_LockMutex(lk);
                 memcpy(shared, g, sizeof(GuideData));
@@ -197,10 +285,16 @@ static int worker(void* arg) {
                 uint64_t wait = 5000ull << (fails < 5 ? fails : 5);
                 if (wait > 120000) wait = 120000;
                 if (fails < 5) fails++;
+                if (fails >= 2 && net_state != 0) { net_state = 0; log_printf("net: offline (lineup: %s)", spk_error(spk)); }
                 log_printf("guide: lineup unavailable (%s) - retrying in %d s", spk_error(spk), (int)(wait / 1000));
                 set_status("Waiting for the network...");
                 next = t + wait;
             }
+        }
+        static uint64_t live_at;
+        if (t >= live_at) {                       // viewer counts every minute (every 10 s while offline)
+            fetch_live(h, js, g, &version);
+            live_at = t + (net_state == 0 ? 10000 : 60000);
         }
         if (tq.state == 1) {
             char id[48]; double at;

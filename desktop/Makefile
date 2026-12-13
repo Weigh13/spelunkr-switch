@@ -9,10 +9,11 @@ QJS     := third_party/quickjs
 FAAD    := third_party/faad2
 OUT     := build
 
-PKGS    := sdl2 SDL2_ttf libavcodec libavutil libswscale libcurl
+PKGS    := sdl2 SDL2_ttf libavcodec libavutil libswscale libcurl zlib
 UNAME   := $(shell uname -s)
 BUILD_ID ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
-UA      := spelunkr-pc/1.0 (PC; unofficial; +https://spelunkr.tv)
+APP_VERSION ?= 1.1.0
+UA      := spelunkr-pc/$(APP_VERSION) (PC; unofficial; +https://spelunkr.tv)
 
 ifneq (,$(findstring MINGW,$(UNAME))$(findstring MSYS,$(UNAME)))
   EXE      := .exe
@@ -29,7 +30,7 @@ CORE_SRC := $(CORE)/tuner.c $(CORE)/spelunkr.c $(CORE)/http_curl.c $(CORE)/mp4de
             $(CORE)/log.c $(CORE)/audio.c $(CORE)/muzak.c $(CORE)/h264poc.c
 QJS_SRC  := $(QJS)/quickjs.c $(QJS)/libregexp.c $(QJS)/libunicode.c $(QJS)/dtoa.c $(wildcard $(QJS)/cutils.c)
 FAAD_SRC := $(wildcard $(FAAD)/libfaad/*.c)
-APP_SRC  := src/main.c src/dplayer.c src/ui.c src/guide.c src/guide_ui.c src/input.c src/favorites.c src/social.c src/sfx.c src/subs.c src/profiles.c src/views.c src/media.c src/mine.c src/link_host.c
+APP_SRC  := src/main.c src/dplayer.c src/ui.c src/guide.c src/guide_ui.c src/input.c src/favorites.c src/social.c src/sfx.c src/subs.c src/profiles.c src/views.c src/media.c src/mine.c src/link_host.c src/extras.c src/pip.c src/hwdec.c
 SRC      := $(APP_SRC) $(CORE_SRC) $(QJS_SRC) $(FAAD_SRC)
 OBJ      := $(patsubst %.c,$(OUT)/obj/%.o,$(subst ../,up/,$(SRC)))
 
@@ -37,7 +38,7 @@ CFLAGS  ?= -O2 -g
 CFLAGS  += -DAUDIO_OUT_RATE=48000 -std=gnu11 -Wall -Wno-unused-function -Wno-unused-variable -Wno-sign-compare -Wno-misleading-indentation \
            -I$(CORE) -I$(QJS) -I$(FAAD)/include -I$(FAAD)/libfaad -Isrc \
            -DHAVE_STDINT_H -DHAVE_STRING_H -DHAVE_INTTYPES_H -DHAVE_MEMCPY -DPACKAGE_VERSION=\"2.11.4\" -D_GNU_SOURCE \
-           -DBUILD_ID=\"$(BUILD_ID)\" -DSPK_USER_AGENT="\"$(UA)\"" \
+           -DBUILD_ID=\"$(BUILD_ID)\" -DAPP_VERSION=\"$(APP_VERSION)\" -DSPK_USER_AGENT="\"$(UA)\"" \
            $(PLATFORM) $(shell pkg-config --cflags $(PKGS))
 LIBS    := $(shell pkg-config --libs $(PKGS)) -lm $(PLATLIBS)
 
