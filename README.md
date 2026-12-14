@@ -14,6 +14,8 @@
 
 <p align="center"><img src="docs/feature-tour.jpg" alt="spelunkr.tv: live channels, an old-school TV guide, live chat and reactions. SPELUNKR for Switch adds retro TV sets, cozy rooms and your 3DS as the remote" width="100%"></p>
 
+<p align="center"><img src="docs/whats-new.jpg" alt="New in v1.1: picture-in-picture, a mini guide in the corner, show facts and more" width="100%"></p>
+
 ## Features
 **From spelunkr.tv**
 - "Live" TV channels streamed from the Internet Archive, in sync with the website
@@ -24,7 +26,7 @@
 - Retro TV sets (50s to 90s) and cozy rooms to watch them in, or plain full screen
 - Your New 3DS as the remote and second screen
 - **Picture-in-picture** (new in v1.1): a second channel or a mini guide in the corner, in three sizes. Flip its channel with the right stick and swap it onto the big screen with **B**
-- **Hardware video decoding** (new in v1.1): the Switch's own video chip plays the picture, so HD tapes run smoothly.
+- **Hardware video decoding** (new in v1.1): the Switch's own video chip plays the picture, so HD tapes run smoothly. When a tape is too big anyway, the app finds a smaller copy of it on archive.org
 - Bulletins that crawl along the bottom when a new channel starts or a favorite show comes on
 - Show facts on the info banner (from Wikipedia and the Internet Archive), auto volume to even out loud and quiet tapes, and a Stats page
 - Captions, favorites, profiles, a sleep timer, a TV-guide book and a lock for the controls (handy with little kids)
