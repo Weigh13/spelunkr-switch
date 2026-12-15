@@ -126,14 +126,17 @@ static void trouble(Run* r, const char* msg) {
 // Writing new index pieces to the card: on a background thread when the app
 // offers one (3DS logs showed some first-time writes crawling at ~30 KB/s, which
 // held up the picture for up to 40 s), otherwise right here.
-typedef struct { IxCache* ix; char dir[300]; char url[700]; int64_t (*now_ms)(void); volatile int* cancel; } IxSaveJob;
+typedef struct { IxCache* ix; char dir[300]; char url[700]; int64_t (*now_ms)(void); volatile int* cancel; void (*lock)(uint64_t key, int on); } IxSaveJob;
 static void ixc_save_job(void* arg) {
     IxSaveJob* j = arg;
     IxSaveTimes t;
     uint32_t new_bytes = 0;
     for (int i = j->ix->saved_n; i < j->ix->n; i++) new_bytes += j->ix->p[i].len;
     int fresh = j->ix->saved_n == 0;
+    uint64_t key = ixc_fnv(j->url);
+    if (j->lock) j->lock(key, 1);                    // (another save of this tape waits here)
     uint32_t w = ixc_save(j->ix, j->dir, j->url, j->now_ms, &t, j->cancel);
+    if (j->lock) j->lock(key, 0);
     if (new_bytes)
         log_printf("index cache: wrote %.0f of %.0f KB to the card (%s file)%s: open %d ms, write %d ms in %d pieces (slowest %d ms), close %d ms, tidy %d ms",
                    w / 1024.0, new_bytes / 1024.0, fresh ? "new" : "existing", t.stopped ? ", stopped early (exiting)" : "",
@@ -157,6 +160,7 @@ static void ixc_keep(IxCache* ix, const TunerConfig* cfg, const char* url) {
         snprintf(j->url, sizeof(j->url), "%s", url);
         j->now_ms = cfg->now_ms;
         j->cancel = cfg->write_cancel;
+        j->lock = cfg->cache_lock;
         if (!cfg->run_later) { ixc_save_job(j); return; }
         if (cfg->run_later(ixc_save_job, j)) return;      // (the job frees everything)
         log_printf("index cache: background writer busy - not saving this one");
@@ -486,7 +490,7 @@ static int play_tape_d(Run* r, Http* http, const TunerConfig* cfg, const char* s
     }
     int first_audio = 1, n;
     uint64_t a_base = r->emitted;                    // where this tape's sound starts in the program
-    int a_gaps = 0; double a_gap_s = 0;
+    int a_gaps = 0, a_over = 0; double a_gap_s = 0, a_over_s = 0;
     while (buf && !stopped(r) && (n = mp4_next(m, &s)) == 1) {
         double rel_ms = (s.time - seek) * 1000.0;
         // Past the end: stop once the audio budget is full. The AAC decoder
@@ -573,6 +577,14 @@ static int play_tape_d(Run* r, Http* http, const TunerConfig* cfg, const char* s
                     if (!a_gaps) log_printf("tape: holes in this tape's sound (first at %.1fs, %.0f ms) - filling them with silence", s.time, gap / FRAMES_PER_MS);
                     a_gaps++; a_gap_s += gap / (double)AUDIO_OUT_RATE;
                     while (gap && r->emitted < r->target) { uint32_t c = gap < 2048 ? (uint32_t)gap : 2048; emit(r, zero, c); gap -= c; }
+                } else if (r->emitted > want + (uint64_t)(0.06 * AUDIO_OUT_RATE) && r->emitted - want < (uint64_t)(30 * AUDIO_OUT_RATE)) {
+                    // The other way round: the file's audio frames are stamped closer together than
+                    // the sound they hold (Toonami '99: ~0.2% - the sound crept ahead of the picture,
+                    // 0.4 s in a few minutes). Follow the stamps, as the picture does: drop the excess.
+                    uint64_t over = r->emitted - want;
+                    if (!a_over) log_printf("tape: this tape's sound runs ahead of its timestamps (first at %.1fs, %.0f ms) - trimming it to stay in sync", s.time, over / FRAMES_PER_MS);
+                    a_over++; a_over_s += over / (double)AUDIO_OUT_RATE;
+                    r->skip = (double)over;
                 }
             }
             if (!logged_audio) { logged_audio = 1; log_printf("tape: first audio queued"); }
@@ -625,6 +637,7 @@ static int play_tape_d(Run* r, Http* http, const TunerConfig* cfg, const char* s
     if (failed) { log_printf("tape: read error: %s", mp4_error(m)); k->message(k->user, "Lost the signal - reconnecting..."); }
     log_printf("tape: done (%u req, %.0f KB total)", (unsigned)mp4_stats(m)->requests, mp4_stats(m)->bytes / 1024.0);
     if (a_gaps) log_printf("tape: filled %d holes in the sound (%.1f s of silence)", a_gaps, a_gap_s);
+    if (a_over) log_printf("tape: trimmed the sound %d times to its timestamps (%.1f s in all)", a_over, a_over_s);
     if (mp3) mp3_flush(mp3, emit, r);
     free(au);
     free(buf);

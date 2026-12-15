@@ -20,5 +20,15 @@ AVFrame* hwdec_download(const AVFrame* f, int who);
 const char* hwdec_name(void);
 // Too many failures: stop using it (the next decoder opens in software).
 void hwdec_disable(const char* why);
+// Every call into the video engine goes through this one lock (decode, copy out, open, close,
+// flush, letting go of a picture): Switch 5d9f5d9 showed the main picture's decoder stalling
+// 6-20 s each time the corner's decoder started or stopped, until it stuck for good ("sound
+// only" on every channel). Recursive; a no-op cost when nothing else holds it.
+void hwdec_lock(void);
+void hwdec_unlock(void);
+// After a sleep: a new hardware device for decoders opened from now on.
+void hwdec_reset_device(void);
+// Back on after hwdec_disable (a fresh start after a sleep).
+void hwdec_enable(void);
 // At exit, after every decoder is closed: lets the video engine go.
 void hwdec_quit(void);

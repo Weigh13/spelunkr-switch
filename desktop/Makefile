@@ -12,7 +12,7 @@ OUT     := build
 PKGS    := sdl2 SDL2_ttf libavcodec libavutil libswscale libcurl zlib
 UNAME   := $(shell uname -s)
 BUILD_ID ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
-APP_VERSION ?= 1.1.0
+APP_VERSION ?= 1.1.1
 UA      := spelunkr-pc/$(APP_VERSION) (PC; unofficial; +https://spelunkr.tv)
 
 ifneq (,$(findstring MINGW,$(UNAME))$(findstring MSYS,$(UNAME)))
@@ -63,7 +63,7 @@ $(OUT)/obj/%.o: %.c
 
 assets:
 	@mkdir -p $(OUT)/assets/fonts
-	cp $(ROMFS)/glue.js $(ROMFS)/chat-rooms.json assets/guide.js assets/mychannels.js assets/reactions.bmp assets/TWEMOJI.txt assets/icon.png $(OUT)/assets/
+	cp $(ROMFS)/glue.js $(ROMFS)/chat-rooms.json assets/guide.js assets/mychannels.js assets/reactions.bmp assets/tour.bmp assets/TWEMOJI.txt assets/icon.png $(OUT)/assets/
 	cp assets/fonts/*.ttf $(OUT)/assets/fonts/
 	@[ ! -d assets/scenes ] || cp -r assets/scenes $(OUT)/assets/
 	cp ../3ds/fonts/OFL-*.txt $(OUT)/assets/fonts/ 2>/dev/null || true

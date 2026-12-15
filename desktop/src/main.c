@@ -30,13 +30,14 @@
 #include "link_host.h"
 #include "extras.h"
 #include "pip.h"
+#include "hwdec.h"
 #include "spklink.h"
 #define SPK_LINE SPK_LINK_LINE_MAX
 #define spk_field spk_link_field
 #include "media.h"
 
 #ifndef APP_VERSION
-#define APP_VERSION "1.1.0"
+#define APP_VERSION "1.1.1"
 #endif
 #ifndef BUILD_ID
 #define BUILD_ID "dev"
@@ -383,7 +384,7 @@ static void pk_open(void) {
     click();
     log_printf("picker: opened");
 }
-static void pk_close(void) { pk.open = false; view_thumbs_free(); log_printf("picker: closed"); }
+static void pk_close(void) { pk.open = false; log_printf("picker: closed"); }   // (its pictures stay ready for next time)
 static void pk_choose(void) {
     int i = pk.col[pk.row];
     if (pk.row == 0) {                                         // a set (or full screen): no room
@@ -1070,6 +1071,7 @@ static bool menu_is_open(void);
 static struct { bool open; int sel; uint64_t flash_until; int flash; float scroll; float stick, lstick; bool size_dirty; float mouse_x, mouse_y; } chat_ui;
 // scroll: pixels up from the newest message (0 = following the chat). stick: the right stick (-1..1).
 static uint64_t sync_until;             // "picture timing" readout after the shoulder buttons / [ ]
+static char assets_dir[700];           // where the app's pictures are (the tour's, the reactions')
 static SDL_Texture* react_tex;          // assets/reactions.bmp: the seven reactions as Twemoji art, 96 px each
 
 static void react_load(const char* assets) {
@@ -1645,6 +1647,7 @@ static void room_draw_zoomed(int vw, const SDL_Rect* crop, const ViewState* vs, 
 
 // ---- the picture-in-picture corner (Menu > CHANNELS > Picture-in-picture)
 static SDL_Texture* pip_tex; static float pip_asp = 4.0f / 3; static int pip_st;
+static SDL_Texture* bridge_tex; static float bridge_asp = 4.0f / 3;   // (a swap: the corner's picture, big, until the main one plays)
 static SDL_FRect pip_hit;
 static uint64_t pip_pend_at;          // (pip_step, below: a new corner channel waiting to tune)
 static int pip_browse;                // the mini guide: rows moved from this channel with the right stick (0 = on it)
@@ -1674,7 +1677,18 @@ static void draw_pip_corner(void) {
         ui_round_rect_grad(cx, cy, cw, chh, 10, rgba(C_INK, 250), rgba(C_INDIGO, 248));
         ui_rect(x, y, W, H, rgba(0, 255));
         bool pend = pip_pend_at != 0;
-        if (pip_tex && !pend) {
+        const char* card = NULL;
+        if (!pend && pip_in_break(&card)) {                       // a station break: its card, like the big screen's
+            int bi = guide_find_channel(Gall, cfg.pip_ch);
+            Rgba col = bi >= 0 ? ui_parse_color(Gall->ch[bi].color, C_ROW) : rgba(C_ROW, 255);
+            ui_grad_v(x, y, W, H, col, rgba((uint32_t)(col.r * 0.35f) << 16 | (uint32_t)(col.g * 0.35f) << 8 | (uint32_t)(col.b * 0.35f), 255));
+            const char* text = card && card[0] ? card : bi >= 0 ? Gall->ch[bi].name : "SPELUNKR";
+            char t[260]; snprintf(t, sizeof(t), "%s", text);
+            int fs = sz == 2 ? 26 : sz == 1 ? 22 : 18;
+            float th = ui_text_block(FONT_VCR, fs, x + W / 2, 0, W - 20, rgba(0, 0), t);   // measure
+            if (th > H - 16) { fs = fs * 3 / 4; th = ui_text_block(FONT_VCR, fs, x + W / 2, 0, W - 20, rgba(0, 0), t); }
+            ui_text_block(FONT_VCR, fs, x + W / 2, y + (H - th) / 2, W - 20, rgba(0xFFFFFF, 255), t);
+        } else if (pip_tex && !pend) {
             float dw = W, dh = W / pip_asp;
             if (dh > H) { dh = H; dw = H * pip_asp; }
             SDL_FRect d = { x + (W - dw) / 2, y + (H - dh) / 2, dw, dh };
@@ -1832,6 +1846,13 @@ static void draw_frame(void) {
         if (has_video) draw_picture_in(&area);
         else if (p && is_break(p) && (playing || st == DP_BUFFERING)) draw_break(p, &c);
         else if (p && playing && now - tune_at > 4000 && no_video_since && now - no_video_since > 2000) draw_sound_only();
+        else if (bridge_tex) {                                   // a swap: the corner's picture, big, until the main one plays
+            float dw = area.w, dh = area.w / bridge_asp;
+            if (dh > area.h) { dh = area.h; dw = area.h * bridge_asp; }
+            ui_rect(area.x, area.y, area.w, area.h, rgba(0, 255));
+            SDL_FRect d = { area.x + (area.w - dw) / 2, area.y + (area.h - dh) / 2, dw, dh };
+            SDL_RenderCopyF(ren, bridge_tex, NULL, &d);
+        }
         else draw_tuning();
         if (now < snow_until && has_video) ui_snow(0, 0, UI_W, UI_H, 235);   // channels flicking past
     }
@@ -2259,6 +2280,7 @@ static struct {
     char name[MINE_NAME];           // rename (PC typing)
     int  name_for;                  // ... a profile (0) or one of my channels (1)
     int  my_ch, my_row, my_armed;
+    int  tour_page; bool tour_first; uint64_t tour_at;   // card 13, the welcome tour: page, opened at first run (closes the menu too), page turned at
     int  ln_row; bool ln_armed;     // card 11, the 3DS remote: row, "forget" pressed once   // card 10 my channels: -1 the channel list / a channel's programs, row, delete pressed once (row+1)
 } menu;
 enum { PIN_APP = 1, PIN_SET, PIN_SET2 };
@@ -2389,6 +2411,7 @@ static void pip_swap(void) {                                      // the corner'
     snprintf(big, sizeof(big), "%s", cfg.pip_ch);
     snprintf(small, sizeof(small), "%s", cfg.last);
     snprintf(cfg.pip_ch, sizeof(cfg.pip_ch), "%s", small);
+    pip_bridge_begin();                                  // (the corner's picture goes big straight away)
     pip_tune(small);
     tune(big);
     config_save();
@@ -2449,7 +2472,7 @@ static void menu_change(int it, int dir, bool activate) {
     case M_LOCK: if (activate) lock_controls(true); return;
     case M_UPDATES: if (activate) { menu.card = 14; if (upd_state(NULL, 0) != 2) upd_check(UPD_REPO, APP_VERSION, UPD_ASSET); } return;
     case M_STATS: if (activate) menu.card = 12; return;
-    case M_TIPS: if (activate) menu.card = 13; return;
+    case M_TIPS: if (activate) { menu.card = 13; menu.tour_page = 0; menu.tour_first = false; menu.tour_at = SDL_GetTicks64(); } return;
     case M_PIP: pip_set_mode((cfg.pip_mode + 3 + dir) % 3); return;
     case M_PIPSIZE: cfg.pip_size = (cfg.pip_size + 3 + dir) % 3; config_save(); return;
     default: return;
@@ -3188,6 +3211,7 @@ static void upd_card_act(void) {
 #endif
 }
 
+static void tour_key(SDL_Keycode k);
 static bool menu_key(SDL_Keycode k) {
     if (menu.card == 3) { ed_key(k); return true; }
     if (menu.card == 4) { fav_card_key(k); return true; }
@@ -3198,6 +3222,7 @@ static bool menu_key(SDL_Keycode k) {
     if (menu.card == 9) { name_card_key(k); return true; }
     if (menu.card == 10) { my_card_key(k); return true; }
     if (menu.card == 11) { ln_card_key(k); return true; }
+    if (menu.card == 13) { tour_key(k); return true; }
     if (menu.card == 14 && (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE)) { upd_card_act(); return true; }
 #ifndef __SWITCH__
     if (menu.card == 12 && (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE)) { open_logs_folder(); return true; }
@@ -3866,24 +3891,133 @@ static void draw_stats_card(void) {
     draw_card("STATS", L, n);
 }
 
-static void draw_tips_card(void) {
-    static char l[9][200];
-    const char* L[9]; int n = 0;
-    snprintf(l[n++], sizeof(l[0]), "Guide\t%s - what's on every channel, now and later", in_label(A_GUIDE));
-    snprintf(l[n++], sizeof(l[0]), "Spelunk\t%s - jump to a surprise channel", in_label(A_SPELUNK));
-    snprintf(l[n++], sizeof(l[0]), "Star a show\t%s while it's on - a bulletin says when it's on again", in_label(A_FAVORITE));
-    snprintf(l[n++], sizeof(l[0]), "TV sets, rooms\t%s, or Menu > PICTURE: a 50s-90s set, or the TV in a room", in_label(A_VIEWS));
-    snprintf(l[n++], sizeof(l[0]), "Chat\t%s - spelunkr.tv's chat; send a reaction", in_label(A_CHAT));
-    snprintf(l[n++], sizeof(l[0]), "Bulletins\tNew channels, favorites and lost signal crawl along the bottom");
+// ---- the welcome tour (card 13): a few pages, one idea each, with a picture (assets/tour.bmp:
+// five 320x220 illustrations side by side) and the buttons that go with it. First run, and
+// Menu > APP > Tips.
+#define TOUR_N 5
+static SDL_Texture* tour_tex; static bool tour_tried;
+static void tour_close(void) {
+    menu.card = 0;
+    if (menu.tour_first) { menu.open = false; menu.tour_first = false; }
+}
+static void tour_key(SDL_Keycode k) {
+    int was = menu.tour_page;
+    switch (k) {
+    case SDLK_RIGHT: case SDLK_RETURN: case SDLK_KP_ENTER: case SDLK_SPACE:
+        if (menu.tour_page + 1 < TOUR_N) menu.tour_page++; else { tour_close(); return; }
+        break;
+    case SDLK_LEFT: case SDLK_BACKSPACE:
+        if (menu.tour_page > 0) menu.tour_page--; else if (k == SDLK_BACKSPACE) { tour_close(); return; }
+        break;
+    case SDLK_ESCAPE: tour_close(); return;
+    default: return;
+    }
+    if (menu.tour_page != was) { click(); menu.tour_at = SDL_GetTicks64(); }
+}
+// Left-aligned, word-wrapped text; returns the height used.
+static float tour_wrap(FontId f, int px, float x, float y, float max_w, float lh, Rgba c, const char* s) {
+    char line[300]; size_t n = 0; float yy = y;
+    const char* p = s;
+    while (*p) {
+        const char* w = p; while (*p && *p != ' ') p++;
+        size_t wl = (size_t)(p - w);
+        char trial[300];
+        snprintf(trial, sizeof(trial), "%.*s%s%.*s", (int)n, line, n ? " " : "", (int)wl, w);
+        if (n && ui_text_width(f, px, trial) > max_w) {
+            line[n] = 0; ui_text(f, px, x, yy, c, ALIGN_LEFT, line); yy += lh;
+            n = (size_t)snprintf(line, sizeof(line), "%.*s", (int)wl, w);
+        } else n = (size_t)snprintf(line, sizeof(line), "%s", trial);
+        while (*p == ' ') p++;
+    }
+    if (n) { line[n] = 0; ui_text(f, px, x, yy, c, ALIGN_LEFT, line); yy += lh; }
+    return yy - y;
+}
+static float tour_glyph_w(const char* label) { float w = ui_text_width(FONT_UI_BOLD, 15, label); return w + 14 < 26 ? 26 : w + 14; }
+static void draw_tour(void) {
+    if (!tour_tried) {
+        tour_tried = true;
+        char path[700]; snprintf(path, sizeof(path), "%s/tour.bmp", assets_dir);
+        SDL_Surface* sf = SDL_LoadBMP(path);
+        if (sf) { tour_tex = SDL_CreateTextureFromSurface(ren, sf); SDL_FreeSurface(sf); }
+        if (tour_tex) { SDL_SetTextureBlendMode(tour_tex, SDL_BLENDMODE_BLEND); SDL_SetTextureScaleMode(tour_tex, SDL_ScaleModeLinear); }
+        else log_printf("tour: no pictures (%s)", SDL_GetError());
+    }
+    int pg = menu.tour_page < 0 ? 0 : menu.tour_page >= TOUR_N ? TOUR_N - 1 : menu.tour_page;
+    bool pad = in_pad_mode();
+    char chs[64]; snprintf(chs, sizeof(chs), "%s / %s", in_label(A_CH_UP), in_label(A_CH_DOWN));
+    const char* pip_cycle = pad ? "R-stick \xE2\x86\x94" : "Shift+\xE2\x86\x90/\xE2\x86\x92";
+    const char* pip_ch = pad ? "R-stick \xE2\x86\x95" : "Shift+\xE2\x86\x91/\xE2\x86\x93";
 #ifdef __SWITCH__
-    snprintf(l[n++], sizeof(l[0]), "Lock\tMenu > CHANNELS > Lock controls; hold L + R and press Y to unlock");
+    const char* lock_k = "L+R+Y"; const char* lock_t = "Unlock (lock it in Menu > CHANNELS)";
 #else
-    snprintf(l[n++], sizeof(l[0]), "Screenshot\tF12 - saved in Pictures/SPELUNKR");
-    snprintf(l[n++], sizeof(l[0]), "Lock\tCtrl+Alt+L (or L + R + Y) locks and unlocks the controls");
+    const char* lock_k = pad ? "L+R+Y" : "Ctrl+Alt+L"; const char* lock_t = "Lock and unlock the controls";
 #endif
-    snprintf(l[n++], sizeof(l[0]), "Any button\tMenu > APP > Controls changes any key or button");
-    for (int i = 0; i < n; i++) L[i] = l[i];
-    draw_card("TIPS", L, n);
+    static const char* KICK[TOUR_N] = { "FREE CABLE TV FROM THE INTERNET ARCHIVE", "THE GUIDE", "PICTURE-IN-PICTURE", "CHAT AND REACTIONS", "TV SETS, ROOMS AND MORE" };
+    static const char* TITLE[TOUR_N] = { "Welcome to SPELUNKR", "What's on?", "Two channels at once", "Watch together", "Make it yours" };
+    static const char* BODY[TOUR_N] = {
+        "Every channel plays live on spelunkr.tv's schedule: the same show, at the same moment, as everyone else tuned in. Flip around like it's a Saturday morning in 1994.",
+        "An old-school TV guide shows every channel, now and later. Can't decide? Spelunk drops you on a surprise channel.",
+        "Keep an eye on a second channel, or a mini guide, in the corner of the screen. Swap it onto the big screen whenever you like.",
+        "spelunkr.tv's live chat sits beside the picture, and reactions from everyone watching float up over the show.",
+        "Watch on a 1950s-90s TV set or in a cozy room, set a sleep timer, and change any button in Menu > APP > Controls." };
+    const char* K[3] = { 0 }; const char* T[3] = { 0 };
+    switch (pg) {
+    case 0: K[0] = chs; T[0] = "Change the channel"; K[1] = in_label(A_LAST); T[1] = "Back to the last one"; K[2] = in_label(A_INFO); T[2] = "What's on now"; break;
+    case 1: K[0] = in_label(A_GUIDE); T[0] = "TV guide"; K[1] = in_label(A_SPELUNK); T[1] = "Spelunk: a surprise channel"; K[2] = in_label(A_FAVORITE); T[2] = "Star a show - a bulletin says when it's on"; break;
+    case 2: K[0] = pip_cycle; T[0] = "Corner: off, a channel, a mini guide"; K[1] = pip_ch; T[1] = "Change the corner's channel"; K[2] = in_label(A_LAST); T[2] = "Swap it onto the big screen"; break;
+    case 3: K[0] = in_label(A_CHAT); T[0] = "Chat and reactions"; break;
+    case 4: K[0] = in_label(A_VIEWS); T[0] = "TV sets and rooms"; K[1] = in_label(A_MENU); T[1] = "Menu"; K[2] = lock_k; T[2] = lock_t; break;
+    }
+    // the page: a dark backdrop, a big card
+    ui_rect(0, 0, UI_W, UI_H, rgba(0x05030f, 150));
+    const float w = 1040, h = 520, x = (UI_W - w) / 2, y = (UI_H - h) / 2 - 6;
+    ui_round_rect(x + 8, y + 16, w, h, 28, rgba(0, 120));
+    ui_round_rect_grad(x, y, w, h, 28, rgba(C_INK, 250), rgba(C_INDIGO, 246));
+    ui_round_outline(x, y, w, h, 28, 1, rgba(0xFFFFFF, 34));
+    // the picture
+    float t = (SDL_GetTicks64() - menu.tour_at) / 260.0f; if (t > 1) t = 1;
+    float e = 1 - (1 - t) * (1 - t) * (1 - t);                 // (ease out: the page settles in)
+    const float iw = 420, ih = 289, ix = x + 44, iy = y + 64;
+    ui_round_rect(ix + 4, iy + 10 + (1 - e) * 10, iw, ih, 24, rgba(0, 90));
+    if (tour_tex) {
+        SDL_Rect src = { pg * 320, 0, 320, 220 };
+        SDL_FRect dst = { ix, iy + (1 - e) * 10, iw, ih };
+        SDL_SetTextureAlphaMod(tour_tex, (Uint8)(255 * e));
+        SDL_RenderCopyF(ren, tour_tex, &src, &dst);
+        SDL_SetTextureAlphaMod(tour_tex, 255);
+    } else {
+        ui_round_rect(ix, iy, iw, ih, 24, rgba(C_ROW, 255));
+        char nb[8]; snprintf(nb, sizeof(nb), "%d", pg + 1);
+        ui_text(FONT_VCR, 120, ix + iw / 2, iy + ih / 2 - 60, rgba(C_GOLD, 255), ALIGN_CENTER, nb);
+    }
+    // the words
+    float tx = x + 510 + (1 - e) * 18, tw = w - 510 - 50, ty = y + 64;
+    uint8_t a = (uint8_t)(255 * e);
+    ui_text(FONT_MONO, 14, tx, ty, rgba(C_GOLD, a), ALIGN_LEFT, KICK[pg]);
+    ui_text(FONT_UI_BOLD, 38, tx, ty + 24, rgba(0xFFFFFF, a), ALIGN_LEFT, TITLE[pg]);
+    float bh = tour_wrap(FONT_UI, 19, tx, ty + 84, tw, 28, rgba(C_TEXT, (uint8_t)(225 * e)), BODY[pg]);
+    float ky = ty + 84 + bh + 26;
+    for (int i = 0; i < 3 && K[i]; i++) {
+        float gw = tour_glyph_w(K[i]);
+        ui_round_rect(tx - 6, ky - 6, tw + 12, 44, 12, rgba(0xFFFFFF, (uint8_t)(10 * e)));
+        ui_button_glyph(tx + 8 + gw / 2, ky + 16, K[i], rgba(C_GOLD, a), rgba(C_INDIGO, a));
+        ui_text_fit(FONT_UI_BOLD, 17, tx + 24 + gw, ky + 5, rgba(C_TEXT, a), ALIGN_LEFT, tw - gw - 28, T[i]);
+        ky += 52;
+    }
+    // the dots and what the buttons do here
+    float dy = y + h - 46, dw = TOUR_N * 26.0f, dx = x + (w - dw) / 2;
+    for (int i = 0; i < TOUR_N; i++) {
+        bool on = i == pg;
+        if (on) ui_round_rect(dx + i * 26 + 2, dy, 22, 10, 5, rgba(C_GOLD, 255));
+        else ui_ellipse(dx + i * 26 + 13, dy + 5, 5, 5, rgba(0xFFFFFF, 70));
+    }
+    char hb[80], hn[80];
+    snprintf(hb, sizeof(hb), "%s %s", in_nav_label(3), pg ? "Back" : "Skip");
+    snprintf(hn, sizeof(hn), "%s %s", in_nav_label(2), pg + 1 < TOUR_N ? "Next" : "Start watching");
+    ui_text(FONT_UI_BOLD, 16, x + 44, dy - 6, rgba(C_DIM, 235), ALIGN_LEFT, hb);
+    float nw = ui_text_width(FONT_UI_BOLD, 16, hn) + 30;
+    ui_round_rect(x + w - 44 - nw, dy - 12, nw, 34, 17, rgba(pg + 1 < TOUR_N ? C_ROW : C_RED, 255));
+    ui_text(FONT_UI_BOLD, 16, x + w - 44 - nw / 2, dy - 5, rgba(0xFFFFFF, 255), ALIGN_CENTER, hn);
 }
 
 static void draw_updates_card(void) {
@@ -3926,7 +4060,7 @@ static void draw_menu(void) {
     if (menu.card == 10) { draw_my_card(); return; }
     if (menu.card == 11) { draw_link_card(); return; }
     if (menu.card == 12) { draw_stats_card(); return; }
-    if (menu.card == 13) { draw_tips_card(); return; }
+    if (menu.card == 13) { draw_tour(); return; }
     if (menu.card == 14) { draw_updates_card(); return; }
     if (menu.card == 2) {
         static const char* L[] = {
@@ -4224,6 +4358,10 @@ int main(int argc, char** argv) {
     log_printf("app: v%s at %s", APP_VERSION, nro_path[0] ? nro_path : "(unknown path)");
     if (upd_leftover) log_printf("update: a downloaded update was left from last time (it didn't go in) - removed");
     { char tr[200]; plat_last_exit(tr, sizeof(tr)); if (tr[0]) log_printf("app: last exit got to: %s", tr); }
+    {   // (a long line goes in pieces: the log takes ~500 characters a line)
+        static char cr[1600]; plat_last_crash(cr, sizeof(cr));
+        for (size_t o = 0, L = strlen(cr); o < L; o += 400) log_printf("app: %s%.400s", o ? "  ...crash " : "the last run crashed - ", cr + o);
+    }
 #endif
 
     char assets[700], path[800];
@@ -4283,6 +4421,7 @@ int main(int argc, char** argv) {
     snprintf(path, sizeof(path), "%s/fonts", assets);
     if (!ui_init(ren, path)) { SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "SPELUNKR", "Couldn't load the fonts (assets/fonts).", NULL); return 1; }
     react_load(assets);
+    snprintf(assets_dir, sizeof(assets_dir), "%s", assets);
     view_set_assets(assets);
     snprintf(scenes_dir, sizeof(scenes_dir), "%sscenes", pref_dir);
     view_scan_rooms(scenes_dir);
@@ -4350,15 +4489,42 @@ int main(int argc, char** argv) {
     if (cfg.pip_mode == 2 && cfg.pip_ch[0]) pip_tune(cfg.pip_ch);
     if (prof_count() >= 2 && !prof_me()->kid && !want_channel) {   // "Who's watching?" (a kid profile reopens as itself)
         menu.open = true; menu.card = 5; menu.picker = true; menu.pf_row = prof_cur(); menu.opened_at = SDL_GetTicks64();
-    } else if (!cfg.tips_seen && !want_channel && !shot_prefix) {   // first run: a few tips
+    } else if ((cfg.tips_seen < 2 && !want_channel && !shot_prefix) || getenv("SPELUNKR_TEST_TOUR")) {
+        // The welcome tour: on the first run, and once for everyone updating from before it
+        // (tips_seen 1 was the old one-card tips; 2 = this tour seen).
         menu.open = true; menu.card = 13; menu.opened_at = SDL_GetTicks64();
-        cfg.tips_seen = 1; config_save();
+        menu.tour_page = 0; menu.tour_first = true; menu.tour_at = menu.opened_at;
+        if (cfg.tips_seen == 1) log_printf("tour: new since the last version - showing it once");
+        cfg.tips_seen = 2; config_save();
     }
 
     uint64_t t0 = SDL_GetTicks64();
     bool running = true;
     while (running) {
         SDL_Event e;
+        {   // Back from sleep: the loop stops while the console sleeps, the wall clock doesn't. Everything
+            // that was playing is minutes behind and the video hardware was powered down under it
+            // (Switch 0c189db: slow tunes, "sound only", a stalled corner, then a crash). Fresh
+            // decoders and fresh tunes, all at once.
+            static int64_t last_u;
+            int64_t u = unix_ms();
+            if (last_u && u - last_u > 10000 && !sleeping) {
+                log_printf("app: back from sleep after %.0f s - fresh decoders, both pictures tuned again", (u - last_u) / 1000.0);
+                hwdec_enable();                                  // (if a hang had turned it off: worth trying again)
+                dp_decoder_refresh();
+                pip_wake();
+                if (cfg.last[0] && dp_state() != DP_IDLE) { char id_[48]; snprintf(id_, sizeof(id_), "%s", cfg.last); tune(id_); }
+            }
+            last_u = u;
+        }
+        {   // Warm-up: once the first tape is playing, the TV sets are painted and the ZL picker's pictures
+            // made in the background, a frame at a time - the first set change and the first picker came up
+            // 1.3-1.9 s a set late (Switch 0c189db), the picker taking a 320 ms frame to open.
+            static int warm; static uint64_t warm_at;
+            uint64_t tk = SDL_GetTicks64();
+            if (warm == 0 && dp_state() == DP_PLAYING && tk - t0 > 6000) { warm = 1; warm_at = tk; }
+            else if (warm == 1 && view_warm(ren)) { warm = 2; log_printf("view: sets and picker pictures ready (%.1f s in the background)", (tk - warm_at) / 1000.0); }
+        }
         if (key_i < nkeys && (SDL_GetTicks64() - t0) / 1000.0 >= keys[key_i].at) {      // scripted key (tests)
             SDL_Event k; SDL_zero(k);
             int tx, ty;
@@ -4376,6 +4542,12 @@ int main(int argc, char** argv) {
         while (SDL_PollEvent(&e)) {
             uint64_t now = SDL_GetTicks64();
             if (e.type == SDL_QUIT) { running = false; continue; }
+            if (e.type == SDL_WINDOWEVENT && (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || e.window.event == SDL_WINDOWEVENT_RESIZED)) {
+                int ow = 0, oh = 0; SDL_GetRendererOutputSize(ren, &ow, &oh);
+                log_printf("screen: now %dx%d (window %dx%d)", ow, oh, e.window.data1, e.window.data2);
+            }
+            if (e.type == SDL_RENDER_TARGETS_RESET || e.type == SDL_RENDER_DEVICE_RESET)
+                log_printf("screen: the renderer %s", e.type == SDL_RENDER_DEVICE_RESET ? "was reset (textures lost)" : "lost its off-screen pictures");
 #ifndef __SWITCH__
             if (e.type == SDL_KEYDOWN && e.key.windowID != SYNTH_KEY && e.key.keysym.sym == SDLK_F12) { if (!e.key.repeat) user_shot_pending = true; continue; }
 #endif
@@ -4834,7 +5006,13 @@ int main(int argc, char** argv) {
             // own - a silent skip inside the buffer, or a re-tune if it's still behind after 15 s.
             static uint64_t behind_since, next_try;
             double lag_now = dp_paused() || sleeping ? 0 : behind_ms();
-            if (lag_now > 30000 && dp_state() == DP_PLAYING && now >= next_try) {
+            // Only a tape that was at live and then fell 30 s behind is tuned again. One that came up
+            // 30 s behind (a slow server) would come up behind again: Switch 0c189db re-tuned Cubby Bear
+            // three times that way, 30-40 s each.
+            static uint64_t best_for; static double best_lag;
+            if (best_for != tune_at) { best_for = tune_at; best_lag = 1e12; }
+            if (dp_state() == DP_PLAYING && !dp_paused() && lag_now < best_lag) best_lag = lag_now;
+            if (lag_now > 30000 && best_lag < 10000 && dp_state() == DP_PLAYING && now >= next_try) {
                 // The console slept (the Switch's clock jumps; ours doesn't): nothing buffered can cover it.
                 log_printf("live: %.0f s behind (the console slept, or the tape's server is slow) - re-tuning now", lag_now / 1000);
                 next_try = now + 5000; behind_since = 0;
@@ -4901,8 +5079,32 @@ int main(int argc, char** argv) {
             pip_pending_tick(now);
         }
         pip_tex = pip_update(ren, &pip_asp, &pip_st);
+        {   // a swap's bridge: until the main picture plays the channel (or another tune, or 20 s)
+            const char* bc = pip_bridge_channel();
+            if (bc[0] && (strcmp(bc, cfg.last) || (dp_state() == DP_PLAYING && dp_has_video()) || now - tune_at > 20000)) pip_bridge_end();
+            bridge_tex = pip_bridge_update(ren, &bridge_asp);
+        }
         check_favorite_starts();
         bulletins_tick(now);
+        {   // for the log: what auto volume is doing, and the console docking / undocking
+            static uint64_t av_at;
+            if (cfg.auto_vol && dp_state() == DP_PLAYING && now - av_at > 30000) {
+                av_at = now;
+                log_printf("sound: auto volume x%.2f (level %.0f)", dp_auto_gain(), dp_auto_level());
+                {   // the level stuck at one value: nothing is playing through (Switch 0c189db sat 47 min like this after
+                    // opening chat, with no other word in the log) - say what the player is doing
+                    static double last_lvl; static int same; static uint64_t said;
+                    double lv = dp_auto_level();
+                    same = lv > 0 && lv == last_lvl ? same + 1 : 0; last_lvl = lv;
+                    if (same >= 2 && (!said || SDL_GetTicks64() - said > 300000)) { said = SDL_GetTicks64(); dp_log_status("no sound has moved for a minute"); }
+                }
+            }
+#ifdef __SWITCH__
+            static int mode = -1;
+            int m = plat_handheld() ? 0 : 1;
+            if (m != mode) { if (mode >= 0) log_printf("console: %s", m ? "docked (TV)" : "handheld"); mode = m; }
+#endif
+        }
         ui_frame_begin();
         uint64_t f0 = SDL_GetPerformanceCounter();
         extern unsigned ui_dbg_size, ui_dbg_render, ui_dbg_deferred; ui_dbg_size = ui_dbg_render = ui_dbg_deferred = 0;

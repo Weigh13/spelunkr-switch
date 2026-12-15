@@ -26,6 +26,13 @@ static volatile int disabled;
 static char name[32] = "software";
 static int uv_swap;                       // the hardware copy came out with U and V the wrong way round (self_test)
 static void self_test(void);
+static SDL_mutex* eng_lock;
+static SDL_SpinLock eng_lock_init;
+void hwdec_lock(void) {
+    if (!eng_lock) { SDL_AtomicLock(&eng_lock_init); if (!eng_lock) eng_lock = SDL_CreateMutex(); SDL_AtomicUnlock(&eng_lock_init); }
+    if (eng_lock) SDL_LockMutex(eng_lock);
+}
+void hwdec_unlock(void) { if (eng_lock) SDL_UnlockMutex(eng_lock); }
 
 static void try_open(void) {
     const char* want = getenv("SPELUNKR_HWDEC");
@@ -64,6 +71,11 @@ bool hwdec_available(void) {
 
 const char* hwdec_name(void) { return dev && !disabled ? name : "software"; }
 
+void hwdec_enable(void) {
+    if (!disabled || !dev) return;
+    disabled = 0;
+    log_printf("video: hardware decoding back on");
+}
 void hwdec_disable(const char* why) {
     if (disabled) return;
     disabled = 1;
@@ -77,8 +89,8 @@ static enum AVPixelFormat get_fmt(AVCodecContext* c, const enum AVPixelFormat* f
     for (const enum AVPixelFormat* p = fmts; *p != AV_PIX_FMT_NONE; p++) {       // software: the first plain format
         const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(*p);
         if (d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL)) {
-            static int said;
-            if (!said++) log_printf("video: this tape decodes in software (%s offered no %s pictures)", c->codec ? c->codec->name : "decoder", name);
+            static uint64_t said;                       // (each time, at most every 30 s: it means a decoder went software silently)
+            if (!said || SDL_GetTicks64() - said > 30000) { said = SDL_GetTicks64(); log_printf("video: a decoder fell back to software (%s offered no %s pictures, %dx%d)", c->codec ? c->codec->name : "decoder", name, c->width, c->height); }
             return *p;
         }
     }
@@ -87,7 +99,9 @@ static enum AVPixelFormat get_fmt(AVCodecContext* c, const enum AVPixelFormat* f
 
 bool hwdec_attach(AVCodecContext* ctx) {
     if (!hwdec_available()) return false;
-    ctx->hw_device_ctx = av_buffer_ref(dev);
+    hwdec_lock();
+    ctx->hw_device_ctx = dev ? av_buffer_ref(dev) : NULL;
+    hwdec_unlock();
     if (!ctx->hw_device_ctx) return false;
     ctx->get_format = get_fmt;
     return true;
@@ -103,21 +117,30 @@ bool hwdec_is_hw(const AVFrame* f) { return f && f->hw_frames_ctx && f->format =
 // interleaved) into 256-byte-aligned memory, then U and V are split on the CPU (a quarter of the
 // picture's bytes; the Y plane isn't copied again). Switch 0d3f796 asked the VIC for YUV420P
 // directly: every picture came out blue (its U and V landed the wrong way round).
-typedef struct { AVBufferPool* pool; size_t size; int fails; int logged_w, logged_h; } Who;
+// One per user (0 the main picture, 1 the corner). The corner can have two decoders running at
+// once - the bridge carrying on big while the new corner tunes - so the pools are guarded and kept
+// per size: Switch 0c189db rebuilt the one pool on every picture, from two threads at once
+// (570x320 and 640x480 taking turns, each throwing the other's pool away mid-use), and the corner
+// showed torn green and pink pictures.
+typedef struct { SDL_SpinLock lk; AVBufferPool* pool[2]; size_t size[2]; int next; int fails; int logged[4][2]; int nlogged; } Who;
 static Who who_[NWHO];
 
 static AVFrame* aligned_nv12(Who* w_, int w, int h) {
     int ly = ALIGN_UP(w, AL), luv = ALIGN_UP(w + (w & 1), AL);
     size_t sy = ALIGN_UP((size_t)ly * h, AL), suv = (size_t)luv * ((h + 1) / 2);
     size_t need = sy + suv + AL;
-    if (!w_->pool || w_->size != need) {
-        av_buffer_pool_uninit(&w_->pool);         // (frames still out keep their buffers alive)
-        w_->pool = av_buffer_pool_init(need, NULL);
-        w_->size = need;
-    }
     AVFrame* o = av_frame_alloc();
-    if (!o || !w_->pool) { av_frame_free(&o); return NULL; }
-    o->buf[0] = av_buffer_pool_get(w_->pool);
+    if (!o) return NULL;
+    SDL_AtomicLock(&w_->lk);
+    int k = w_->pool[0] && w_->size[0] == need ? 0 : w_->pool[1] && w_->size[1] == need ? 1 : -1;
+    if (k < 0) {
+        k = w_->next; w_->next ^= 1;
+        av_buffer_pool_uninit(&w_->pool[k]);      // (frames still out keep their buffers alive)
+        w_->pool[k] = av_buffer_pool_init(need, NULL);
+        w_->size[k] = need;
+    }
+    o->buf[0] = w_->pool[k] ? av_buffer_pool_get(w_->pool[k]) : NULL;
+    SDL_AtomicUnlock(&w_->lk);
     if (!o->buf[0]) { av_frame_free(&o); return NULL; }
     uint8_t* base = (uint8_t*)ALIGN_UP((uintptr_t)o->buf[0]->data, AL);
     o->format = AV_PIX_FMT_NV12; o->width = w; o->height = h;
@@ -150,7 +173,12 @@ static AVFrame* split_uv(const AVFrame* nv) {
 AVFrame* hwdec_download(const AVFrame* f, int who) {
     Who* w_ = &who_[who < 0 || who >= NWHO ? 0 : who];
     AVFrame* nv = aligned_nv12(w_, f->width, f->height);
+    hwdec_lock();
+    uint64_t t0 = SDL_GetTicks64();
     int rc = nv ? av_hwframe_transfer_data(nv, f, 0) : AVERROR(ENOMEM);
+    uint64_t took = SDL_GetTicks64() - t0;
+    hwdec_unlock();
+    if (took > 1000) log_printf("video: copying a %dx%d picture out of the hardware took %.1f s%s", f->width, f->height, took / 1000.0, who ? " (pip)" : "");
     AVFrame* o = NULL;
     if (rc >= 0) o = split_uv(nv);
     else {                                         // its own way (the CPU copy): the player converts
@@ -158,7 +186,9 @@ AVFrame* hwdec_download(const AVFrame* f, int who) {
         if (!w_->fails) log_printf("video: the %s copy failed (%s)%s", name, e, who ? " (picture-in-picture)" : "");
         av_frame_free(&nv);
         nv = av_frame_alloc();
+        hwdec_lock();
         rc = nv ? av_hwframe_transfer_data(nv, f, 0) : AVERROR(ENOMEM);
+        hwdec_unlock();
         if (rc >= 0) { o = nv; nv = NULL; }
     }
     av_frame_free(&nv);
@@ -168,16 +198,18 @@ AVFrame* hwdec_download(const AVFrame* f, int who) {
     }
     w_->fails = 0;
     av_frame_copy_props(o, f);
-    if (o->width != w_->logged_w || o->height != w_->logged_h) {   // (once per size: is the colour right?)
-        w_->logged_w = o->width; w_->logged_h = o->height;
-        if (o->format == AV_PIX_FMT_YUV420P) {
-            unsigned long su = 0, sv = 0, sy = 0; int n = 0;
-            for (int y = 0; y < o->height / 2; y += 8) for (int x = 0; x < o->width / 2; x += 8) {
-                su += o->data[1][y * o->linesize[1] + x]; sv += o->data[2][y * o->linesize[2] + x];
-                sy += o->data[0][2 * y * o->linesize[0] + 2 * x]; n++;
-            }
-            if (n) log_printf("video: %s picture %dx%d out%s: average Y %lu, U %lu, V %lu", name, o->width, o->height, who ? " (pip)" : "", sy / n, su / n, sv / n);
+    bool seen = false;                                  // (once per size: is the colour right?)
+    SDL_AtomicLock(&w_->lk);
+    for (int i = 0; i < w_->nlogged && i < 4; i++) if (w_->logged[i][0] == o->width && w_->logged[i][1] == o->height) seen = true;
+    if (!seen) { int i = w_->nlogged++ % 4; w_->logged[i][0] = o->width; w_->logged[i][1] = o->height; }
+    SDL_AtomicUnlock(&w_->lk);
+    if (!seen && o->format == AV_PIX_FMT_YUV420P) {
+        unsigned long su = 0, sv = 0, sy = 0; int n = 0;
+        for (int y = 0; y < o->height / 2; y += 8) for (int x = 0; x < o->width / 2; x += 8) {
+            su += o->data[1][y * o->linesize[1] + x]; sv += o->data[2][y * o->linesize[2] + x];
+            sy += o->data[0][2 * y * o->linesize[0] + 2 * x]; n++;
         }
+        if (n) log_printf("video: %s picture %dx%d out%s: average Y %lu, U %lu, V %lu", name, o->width, o->height, who ? " (pip)" : "", sy / n, su / n, sv / n);
     }
     return o;
 }
@@ -224,7 +256,32 @@ static void self_test(void) {
     av_frame_free(&fr); av_packet_free(&pk); avcodec_free_context(&x);
 }
 
+// After a sleep: a new device for every decoder opened from now on. Switch 2abbe51: decoders
+// opened after a wake on the device from before it worked - until one was closed, and then the
+// engine hung 20 s on every call (both pictures), then for good. Decoders still open keep the
+// old device until they're closed (FFmpeg counts its users).
+void hwdec_reset_device(void) {
+    if (!dev) return;
+    AVBufferRef* d = NULL;
+    int rc = av_hwdevice_ctx_create(&d, dev_type, NULL, NULL, 0);
+    if (rc < 0) { log_printf("video: couldn't reopen the hardware decoder after the sleep - keeping the old one"); return; }
+    hwdec_lock();
+    AVBufferRef* old = dev; dev = d;
+    for (int i = 0; i < NWHO; i++) {             // (the copy-out buffers: fresh too)
+        SDL_AtomicLock(&who_[i].lk);
+        for (int k = 0; k < 2; k++) { av_buffer_pool_uninit(&who_[i].pool[k]); who_[i].size[k] = 0; }
+        SDL_AtomicUnlock(&who_[i].lk);
+    }
+    hwdec_unlock();
+    av_buffer_unref(&old);
+    log_printf("video: hardware decoder reopened after the sleep");
+}
+
 void hwdec_quit(void) {
-    for (int i = 0; i < NWHO; i++) { av_buffer_pool_uninit(&who_[i].pool); who_[i].size = 0; }
-    av_buffer_unref(&dev);
+    for (int i = 0; i < NWHO; i++) for (int k = 0; k < 2; k++) { av_buffer_pool_uninit(&who_[i].pool[k]); who_[i].size[k] = 0; }
+    // (a decoder stuck in the engine may hold the lock: don't wait on it at exit)
+    bool got = false;
+    for (int i = 0; i < 100 && eng_lock && !(got = SDL_TryLockMutex(eng_lock) == 0); i++) SDL_Delay(10);
+    if (got || !eng_lock) { av_buffer_unref(&dev); if (got) SDL_UnlockMutex(eng_lock); }
+    else log_printf("video: the hardware decoder is still busy at exit - leaving it to the system");
 }

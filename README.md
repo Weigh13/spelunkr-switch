@@ -96,7 +96,7 @@ Open an Issue with the newest file from `/switch/spelunkr/logs/` on your SD card
 - The schedule comes from spelunkr.tv's published timetable (`data.spelunkr.tv/timetable.json` and its per-channel day files), so the app always matches the site.
 - Videos stream directly from the Internet Archive. FFmpeg decodes them on the Switch's hardware video decoder (NVDEC), and SPELUNKR runs its own sound thread; the sound card is the clock, so picture and sound stay together, and sound that stalls recovers by itself.
 - It shares its tuner with SPELUNKR for 3DS and PC, so a fix to one helps all three.
-- Requests identify themselves as `spelunkr-switch/1.1.0` and back off when something fails.
+- Requests identify themselves as `spelunkr-switch/<version>` and back off when something fails.
 
 ## Building
 devkitPro (devkitA64 + libnx) with the portlibs `switch-sdl2 switch-sdl2_ttf switch-ffmpeg switch-curl switch-pkg-config`, then in `desktop/`: `sh scripts/fetch-deps.sh && make -f Makefile.switch` (output: `build-switch/spelunkr.nro`). GitHub Actions builds it on every push (`.github/workflows/build.yml`).

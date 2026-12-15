@@ -473,6 +473,7 @@ static const struct { const char* name; int osd; void (*paint)(void); void (*fro
     { "1990s black CRT", OSD_90S, paint_f90, front_f90 },
 };
 static SDL_Thread* painter;
+static void thumbs_decode_all(void);          // (the picker's room pictures: after the sets, same thread)
 static SDL_atomic_t set_ready[5];
 static uint32_t* set_px[5];
 static double set_ms[5];
@@ -480,6 +481,7 @@ static SDL_Texture* set_tex[5];
 static int paint_first = VIEW_F50;
 static int painter_main(void* u) {
     (void)u;
+    SDL_SetThreadPriority(SDL_THREAD_PRIORITY_LOW);           // (the picture, its sound and the UI come first)
     int order[4] = { paint_first }, n = 1;
     for (int v = VIEW_F50; v <= VIEW_F90; v++) if (v != paint_first) order[n++] = v;
     for (int k = 0; k < 4; k++) {
@@ -492,12 +494,13 @@ static int painter_main(void* u) {
         set_px[v] = px; px = NULL;
         SDL_AtomicSet(&set_ready[v], 1);
     }
+    thumbs_decode_all();
     return 0;
 }
 void view_prepare(int v) {
     if (painter) return;
     if (v >= VIEW_F50 && v <= VIEW_F90) paint_first = v;
-    painter = SDL_CreateThread(painter_main, "paint-sets", NULL);
+    painter = SDL_CreateThreadWithStackSize(painter_main, "paint-sets", 256 * 1024, NULL);
 }
 static SDL_Texture* set_texture(SDL_Renderer* r, int v) {
     if (set_tex[v]) return set_tex[v];
@@ -1124,42 +1127,82 @@ void view_quit(void) {
 // ---------------------------------------------------------------- thumbnails (the picker, ZL)
 // Small pictures of each set and room, with what's on playing in them. A room's thumbnail is
 // only its photo, its TV's bezel and the picture (none of its loops): cheap enough for all of them.
-typedef struct { bool tried; SDL_Texture* bg, *front; float q[8]; SDL_FRect fr; } Thumb;
+// The photos are decoded on the painter thread (after the sets) into small surfaces, and only
+// turned into textures here: Switch 0c189db spent 320 ms of one frame opening the picker,
+// decoding every room's photo on the spot.
+typedef struct { bool uploaded; SDL_atomic_t ready; SDL_Surface* sbg, *sfront; SDL_Texture* bg, *front; float q[8]; SDL_FRect fr; } Thumb;
 static Thumb thumbs[VIEW_MAX_ROOMS];
-static void thumb_load(SDL_Renderer* r, int i) {
+static SDL_Surface* scaled(SDL_Surface* s, int w, int h) {
+    if (!s) return NULL;
+    SDL_Surface* c = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0);
+    SDL_FreeSurface(s);
+    if (!c) return NULL;
+    if (w < 1) w = 1; if (h < 1) h = 1;
+    SDL_Surface* sm = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_RGBA32);
+    if (sm) { SDL_SetSurfaceBlendMode(c, SDL_BLENDMODE_NONE); SDL_BlitScaled(c, NULL, sm, NULL); }
+    SDL_FreeSurface(c);
+    return sm;
+}
+static void thumb_decode(int i) {
     Thumb* th = &thumbs[i];
-    if (th->tried) return;
-    th->tried = true;
+    if (SDL_AtomicGet(&th->ready)) return;
     char path[800];
     snprintf(path, sizeof(path), "%s/scene.txt", rooms[i].dir);
     char* t = read_text(path, 8192);
-    if (!t) return;
-    char* save = NULL;
-    for (char* l = strtok_r(t, "\r\n", &save); l; l = strtok_r(NULL, "\r\n", &save)) {
-        float a[8];
-        if (sscanf(l, "quad %f %f %f %f %f %f %f %f", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &a[7]) == 8) {
-            float mx = (a[0] + a[2] + a[4] + a[6]) / 4, my = (a[1] + a[3] + a[5] + a[7]) / 4;
-            for (int k = 0; k < 4; k++) { th->q[2 * k] = mx + (a[2 * k] - mx) * 1.025f; th->q[2 * k + 1] = my + (a[2 * k + 1] - my) * 1.025f; }
-        } else if (sscanf(l, "front %f %f %f %f", &a[0], &a[1], &a[2], &a[3]) == 4) th->fr = (SDL_FRect){ a[0], a[1], a[2], a[3] };
+    if (t) {
+        char* save = NULL;
+        for (char* l = strtok_r(t, "\r\n", &save); l; l = strtok_r(NULL, "\r\n", &save)) {
+            float a[8];
+            if (sscanf(l, "quad %f %f %f %f %f %f %f %f", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5], &a[6], &a[7]) == 8) {
+                float mx = (a[0] + a[2] + a[4] + a[6]) / 4, my = (a[1] + a[3] + a[5] + a[7]) / 4;
+                for (int k = 0; k < 4; k++) { th->q[2 * k] = mx + (a[2 * k] - mx) * 1.025f; th->q[2 * k + 1] = my + (a[2 * k + 1] - my) * 1.025f; }
+            } else if (sscanf(l, "front %f %f %f %f", &a[0], &a[1], &a[2], &a[3]) == 4) th->fr = (SDL_FRect){ a[0], a[1], a[2], a[3] };
+        }
+        free(t);
+        snprintf(path, sizeof(path), "%s/bg.jpg", rooms[i].dir);
+        SDL_Surface* b = media_load_image(path);
+        if (!b) { snprintf(path, sizeof(path), "%s/bg.png", rooms[i].dir); b = media_load_image(path); }
+        th->sbg = scaled(b, 384, 216);
+        snprintf(path, sizeof(path), "%s/front.png", rooms[i].dir);
+        SDL_Surface* f = media_load_image(path);
+        if (f && th->fr.w > 0) th->sfront = scaled(f, (int)(th->fr.w * 0.3f + 0.5f), (int)(th->fr.h * 0.3f + 0.5f));   // (thumbnails are 216-384 wide)
+        else if (f) th->sfront = f;
     }
-    free(t);
-    snprintf(path, sizeof(path), "%s/bg.jpg", rooms[i].dir);
-    SDL_Surface* s = media_load_image(path);
-    if (!s) { snprintf(path, sizeof(path), "%s/bg.png", rooms[i].dir); s = media_load_image(path); }
-    SDL_Surface* c = s ? SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0) : NULL;
-    if (s) SDL_FreeSurface(s);
-    if (c) {
-        SDL_Surface* sm = SDL_CreateRGBSurfaceWithFormat(0, 384, 216, 32, SDL_PIXELFORMAT_RGBA32);
-        if (sm) { SDL_SetSurfaceBlendMode(c, SDL_BLENDMODE_NONE); SDL_BlitScaled(c, NULL, sm, NULL); th->bg = tex_from(r, sm); }
-        SDL_FreeSurface(c);
-    }
-    snprintf(path, sizeof(path), "%s/front.png", rooms[i].dir);
-    th->front = tex_from(r, media_load_image(path));
+    SDL_AtomicSet(&th->ready, 1);
 }
-void view_thumbs_free(void) {
+static void thumbs_decode_all(void) { for (int i = 0; i < nrooms; i++) thumb_decode(i); }
+static void thumb_upload(SDL_Renderer* r, int i) {
+    Thumb* th = &thumbs[i];
+    if (th->uploaded || !SDL_AtomicGet(&th->ready)) return;
+    th->uploaded = true;
+    th->bg = tex_from(r, th->sbg); th->sbg = NULL;
+    th->front = tex_from(r, th->sfront); th->sfront = NULL;
+}
+static void thumb_load(SDL_Renderer* r, int i) {
+    if (!SDL_AtomicGet(&thumbs[i].ready)) {
+        if (painter) return;                          // (the painter gets to it: shown when it's ready)
+        thumb_decode(i);                              // (no painter: here and now)
+    }
+    thumb_upload(r, i);
+}
+// Background warm-up (main thread, a frame at a time): one painted set or room picture becomes
+// a texture per call, so the first change of set and the first ZL picker come up at once.
+// True once everything is ready.
+bool view_warm(SDL_Renderer* r) {
+    view_prepare(paint_first);
+    for (int v = VIEW_F50; v <= VIEW_F90; v++)
+        if (!set_tex[v]) { if (SDL_AtomicGet(&set_ready[v])) { set_texture(r, v); return false; } return false; }
+    for (int i = 0; i < nrooms; i++)
+        if (!thumbs[i].uploaded) { if (SDL_AtomicGet(&thumbs[i].ready)) { thumb_upload(r, i); return false; } return false; }
+    return true;
+}
+void view_thumbs_free(void) {                        // (at quit: the painter is done or never ran)
+    if (painter) { SDL_WaitThread(painter, NULL); painter = NULL; }
     for (int i = 0; i < VIEW_MAX_ROOMS; i++) {
         if (thumbs[i].bg) SDL_DestroyTexture(thumbs[i].bg);
         if (thumbs[i].front) SDL_DestroyTexture(thumbs[i].front);
+        if (thumbs[i].sbg) SDL_FreeSurface(thumbs[i].sbg);
+        if (thumbs[i].sfront) SDL_FreeSurface(thumbs[i].sfront);
         memset(&thumbs[i], 0, sizeof(thumbs[i]));
     }
 }

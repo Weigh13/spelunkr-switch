@@ -17,7 +17,7 @@ OUT     := build-switch
 
 APP_TITLE   := SPELUNKR (unofficial)
 APP_AUTHOR  := TheLogicalShaman - fan app for spelunkr.tv
-APP_VERSION ?= 1.1.0
+APP_VERSION ?= 1.1.1
 
 LIBNX    := $(DEVKITPRO)/libnx
 PORTLIBS := $(DEVKITPRO)/portlibs/switch
@@ -66,7 +66,7 @@ $(OUT)/obj/%.o: %.c
 # romfs: the same app files the PC build ships in assets/ (read from romfs: at run time)
 romfs:
 	@rm -rf $(OUT)/romfs && mkdir -p $(OUT)/romfs/fonts
-	cp $(ROMFS)/glue.js $(ROMFS)/chat-rooms.json assets/guide.js assets/mychannels.js assets/reactions.bmp assets/TWEMOJI.txt $(OUT)/romfs/
+	cp $(ROMFS)/glue.js $(ROMFS)/chat-rooms.json assets/guide.js assets/mychannels.js assets/reactions.bmp assets/tour.bmp assets/TWEMOJI.txt $(OUT)/romfs/
 	cp assets/fonts/*.ttf $(OUT)/romfs/fonts/
 	@[ ! -d assets/scenes ] || cp -r assets/scenes $(OUT)/romfs/
 	cp ../3ds/fonts/OFL-*.txt $(OUT)/romfs/fonts/ 2>/dev/null || true
@@ -77,6 +77,8 @@ $(OUT)/spelunkr.nacp:
 	$(TOOLS)/nacptool --create "$(APP_TITLE)" "$(APP_AUTHOR)" "$(APP_VERSION) ($(BUILD_ID))" $@
 
 $(OUT)/spelunkr.nro: $(OUT)/spelunkr.elf $(OUT)/spelunkr.nacp romfs
+	$(PREFIX)nm -n --defined-only $< | awk '$$2 ~ /^[Tt]$$/ { print $$1, $$3 }' > $(OUT)/romfs/syms.txt   # (function names for crash reports)
+	@ls -l $(OUT)/romfs/syms.txt
 	$(TOOLS)/elf2nro $< $@ --icon=switch/icon.jpg --nacp=$(OUT)/spelunkr.nacp --romfsdir=$(OUT)/romfs
 	@ls -l $@
 

@@ -16,6 +16,8 @@ bool plat_relaunch(const char* nro_path);
 void plat_replace_on_exit(const char* tmp, const char* dst);
 // How far the last exit got, from its trace file; empty when unknown.
 void plat_last_exit(char* out, size_t n);
+// The last run's crash (where it happened, in function names), then cleared. Empty if none.
+void plat_last_crash(char* out, size_t n);
 // Moves the calling thread onto CPU core `core` (0 = where the app and every new thread start;
 // 1 and 2 are otherwise idle). False if the console doesn't let the app use it. `who` is for the log.
 bool plat_thread_core(int core, const char* who);

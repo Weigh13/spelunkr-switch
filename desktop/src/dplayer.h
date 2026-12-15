@@ -27,6 +27,7 @@ bool dp_init(const DpConfig* cfg);         // after SDL_Init(AUDIO)
 void dp_quit(void);
 void dp_tune(const char* channel_id);       // returns at once: the old tune winds down in the background
 void dp_stop(void);
+void dp_decoder_refresh(void);              // back from sleep: a fresh video decoder at the next tune
 void dp_update(SDL_Renderer* r);            // main thread, once per frame: events + newest picture
 
 DpState     dp_state(void);
@@ -51,6 +52,8 @@ void  dp_set_volume(float gain);            // 0..4 (1 = as decoded)
 float dp_volume(void);
 void  dp_set_auto_volume(bool on);         // evens out loud and quiet tapes
 float dp_auto_gain(void);
+double dp_auto_level(void);
+void  dp_log_status(const char* why);        // one line for the log: state, queues, decoder           // the sound level auto volume is working from (0 = off)
 int   dp_video_height(void);              // the tape on now: its picture height (0 = not known yet / no picture)
 bool  dp_hw_decoding(void);               // the main picture is decoded by the video engine (Switch NVDEC)
 bool  dp_sound_dead(void);                // the sound device stopped (pictures go on, silently)                  // what auto volume applies now (1 = nothing)

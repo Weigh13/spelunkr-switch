@@ -18,3 +18,12 @@ const char* pip_title(void);
 // Stop decoding for a while (the picture stays, still); tuning carries on so it comes back at once.
 void pip_set_paused(bool on);
 bool pip_paused(void);             // what's on in the PiP ("" until known)
+// The corner is in a station break now (no picture): *card is the card's text ("" = none).
+bool pip_in_break(const char** card);
+// A swap: the corner's session becomes the big picture until the main player has the channel
+// (false: nothing showing to carry over). End it once the main picture plays, or on any tune.
+bool pip_bridge_begin(void);
+void pip_bridge_end(void);
+const char* pip_bridge_channel(void);        // "" when there's no bridge
+SDL_Texture* pip_bridge_update(SDL_Renderer* r, float* aspect);   // once a frame; NULL = nothing to show
+void pip_wake(void);                          // back from sleep: the corner starts over (fresh tune, fresh decoder)

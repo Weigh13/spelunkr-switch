@@ -23,7 +23,10 @@ LONG = os.environ.get('LONG_SHOW') == '1'   # test-b opens with a 288-minute sho
 DELAY = float(os.environ.get('FAKE_DELAY_MS', '0')) / 1000   # per tape request: archive.org-like round trips
 HD = os.environ.get('HD_TAPE') == '1'      # test-b plays tapeH.mp4 (1280x720) from an archive.org-style item with smaller copies
 BASE = f'http://127.0.0.1:{PORT}'
+FAIL_B = float(os.environ.get('FAIL_B_SECS', '0')); START = time.time()
 T0 = (int(time.time() * 1000) // 60000) * 60000 - 30 * 60000      # schedule starts 30 min ago
+if os.environ.get('BREAK_A_IN'):   # tests: test-a's station break starts this many seconds from now
+    T0 = int(time.time() * 1000 + float(os.environ['BREAK_A_IN']) * 1000 - 120000 - 7 * 270000)
 
 LINEUP = {"engine": 5, "channels": [
     {"id": "test-a", "dial": 5, "name": "Happy Trees", "color": "#3aa37a", "description": "Test channel A"},
@@ -182,6 +185,8 @@ class H(BaseHTTPRequestHandler):
         if 'spelunkr' not in ua:                       # spelunkr's data host turns away unnamed requests
             return self.send_body(403, b'name yourself', 'text/plain')
         p = self.path.split('?')[0]
+        if FAIL_B and '/test-b/' in p and time.time() < START + FAIL_B:   # tests: test-b's timetable fails for a while (Wi-Fi back after a sleep)
+            return self.send_body(503, b'down', 'text/plain')
         if p in FILES: return self.send_body(200, FILES[p], 'application/json')
         if p == '/metadata/test/files':                 # captions (SPK_CAPS_URL): tapeA has archive.org-style ASR captions
             files = [{"name": "tapeA.mp4"}, {"name": "tapeA.asr.srt"}, {"name": "tapeB.mp4"}]

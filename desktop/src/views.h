@@ -16,6 +16,7 @@ enum { OSD_VCR, OSD_50S, OSD_70S, OSD_90S };   // how the TV's own on-screen cha
 
 bool view_thumb(int v, SDL_Renderer* r, SDL_Texture* pic, float aspect, SDL_FRect d);   // the picker's small pictures
 void view_thumbs_free(void);
+bool view_warm(SDL_Renderer* r);              // a frame at a time: sets and picker pictures made ready in the background (true when done)
 void view_set_camera(float x, float y, float z);   // rooms: draw zoomed (photo pixels x,y at the top-left, z times)
 int  view_count(void);                         // VIEW_ROOM0 + the rooms found
 const char* view_name(int v);

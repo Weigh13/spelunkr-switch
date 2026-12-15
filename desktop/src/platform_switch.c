@@ -69,6 +69,99 @@ void plat_last_exit(char* out, size_t n) {
     fclose(f);
 }
 
+// ---------------------------------------------------------------- crashes
+// A crash used to leave nothing behind but the console's "closed because of an error" (Switch
+// 322cc50: docking after a sleep). libnx hands CPU exceptions to this: it writes where it happened
+// (offsets into the app - the build's symbols in romfs:/syms.txt turn them into function names at
+// the next start) and the code addresses on the stack, then ends the app.
+#include <fcntl.h>
+#include <unistd.h>
+u32 __nx_exception_ignoredebug = 1;
+u8 __nx_exception_stack[0x4000] __attribute__((aligned(16)));
+u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
+extern char __start__[];
+static const char* CRASH_FILE = "sdmc:/switch/spelunkr/crash.txt";
+static int hx(char* o, u64 v) {                     // (no printf in here: its locks may be the crashed thread's)
+    static const char D[] = "0123456789abcdef";
+    char t[17]; int n = 0;
+    do { t[n++] = D[v & 15]; v >>= 4; } while (v && n < 16);
+    for (int i = 0; i < n; i++) o[i] = t[n - 1 - i];
+    return n;
+}
+static int put(char* o, const char* s) { int n = 0; while (s[n]) { o[n] = s[n]; n++; } return n; }
+static int addr(char* o, u64 v, u64 base, u64 end) {   // an offset into the app, or "abs:<address>" outside it
+    if (v >= base && v < end) return hx(o, v - base);
+    int n = put(o, "abs:");
+    return n + hx(o + n, v);
+}
+void __libnx_exception_handler(ThreadExceptionDump* ctx) {
+    static char b[2048];
+    u64 base = (u64)(uintptr_t)__start__, text_end = base + 0x8000000;
+    MemoryInfo mi; u32 pi;
+    if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, base)) && mi.addr == base) text_end = base + mi.size;
+    int n = 0;
+    n += put(b + n, "desc 0x"); n += hx(b + n, ctx->error_desc);
+    n += put(b + n, " pc "); n += addr(b + n, ctx->pc.x, base, text_end);
+    n += put(b + n, " lr "); n += addr(b + n, ctx->lr.x, base, text_end);
+    n += put(b + n, " far "); n += hx(b + n, ctx->far.x);
+    n += put(b + n, " esr 0x"); n += hx(b + n, ctx->esr);
+    n += put(b + n, "\nstack");
+    u64 sp = ctx->sp.x, top = sp + 0x4000;
+    if (R_SUCCEEDED(svcQueryMemory(&mi, &pi, sp)) && mi.addr + mi.size < top) top = mi.addr + mi.size;
+    int found = 0;
+    for (u64 a = sp & ~7ULL; a + 8 <= top && found < 24 && n < (int)sizeof(b) - 40; a += 8) {
+        u64 v = *(volatile u64*)(uintptr_t)a;
+        if (v > base + 0x100 && v < text_end && !(v & 3)) { b[n++] = ' '; n += hx(b + n, v - base); found++; }
+    }
+    b[n++] = '\n';
+    int fd = open(CRASH_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { write(fd, b, (size_t)n); close(fd); }
+    svcExitProcess();
+}
+
+// The last run's crash, if there was one, with function names from romfs:/syms.txt (then
+// moved aside to crash-last.txt). Empty if there wasn't.
+static void sym_name(unsigned long long off, char* out, size_t n) {
+    snprintf(out, n, "0x%llx", off);
+    FILE* f = fopen("romfs:/syms.txt", "r");
+    if (!f) return;
+    char line[200], best[160] = ""; unsigned long long best_a = 0;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long long a; char nm[160];
+        if (sscanf(line, "%llx %159s", &a, nm) != 2) continue;
+        if (a > off) break;                          // (sorted by address)
+        best_a = a; snprintf(best, sizeof(best), "%s", nm);
+    }
+    fclose(f);
+    if (best[0]) snprintf(out, n, "%s+0x%llx", best, off - best_a);
+}
+void plat_last_crash(char* out, size_t n) {
+    out[0] = 0;
+    FILE* f = fopen(CRASH_FILE, "r");
+    if (!f) return;
+    char l1[300] = "", l2[600] = "";
+    if (!fgets(l1, sizeof(l1), f)) l1[0] = 0;
+    if (!fgets(l2, sizeof(l2), f)) l2[0] = 0;
+    fclose(f);
+    char old[80]; snprintf(old, sizeof(old), "%s", "sdmc:/switch/spelunkr/crash-last.txt");
+    remove(old); rename(CRASH_FILE, old);
+    unsigned desc = 0; unsigned long long pc = 0, lr = 0, far_ = 0, esr = 0;
+    char spc[200], slr[200];
+    if (sscanf(l1, "desc 0x%x pc %llx lr %llx far %llx esr 0x%llx", &desc, &pc, &lr, &far_, &esr) == 5) {
+        sym_name(pc, spc, sizeof(spc)); sym_name(lr, slr, sizeof(slr));
+        size_t k = (size_t)snprintf(out, n, "error 0x%x at %s, called from %s (address 0x%llx, esr 0x%llx); on the stack:", desc, spc, slr, far_, esr);
+        char* p = l2; int count = 0;
+        while (k + 1 < n && count < 12 && (p = strchr(p, ' '))) {
+            unsigned long long a; p++;
+            if (sscanf(p, "%llx", &a) != 1) break;
+            char nm[200]; sym_name(a, nm, sizeof(nm));
+            k += (size_t)snprintf(out + k, n - k, " %s", nm);
+            if (k >= n) { out[n - 1] = 0; break; }
+            count++;
+        }
+    } else snprintf(out, n, "%.*s", (int)(n - 1), l1);   // (the PC or LR was outside the app: as written)
+}
+
 // newlib's localtime() is UTC unless TZ is set. Ask the console for its local
 // offset and hand it to newlib as a fixed zone (POSIX TZ signs are inverted).
 static void set_local_zone(void) {
