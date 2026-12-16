@@ -1,6 +1,6 @@
 # SPELUNKR for Switch (unofficial)
 
-[![Downloads](https://img.shields.io/github/downloads/Weigh13/spelunkr-switch/total?label=downloads)](https://github.com/Weigh13/spelunkr-switch/releases) [![Latest release](https://img.shields.io/github/v/release/Weigh13/spelunkr-switch)](https://github.com/Weigh13/spelunkr-switch/releases/latest) [![YouTube](https://img.shields.io/badge/YouTube-The%20Logical%20Shaman-red?logo=youtube)](https://www.youtube.com/@thelogicalshaman) [![X](https://img.shields.io/badge/X-@LogicalShaman-black?logo=x)](https://x.com/LogicalShaman)
+[![Downloads](https://img.shields.io/github/downloads/Weigh13/spelunkr-switch/total?label=downloads)](https://github.com/Weigh13/spelunkr-switch/releases) [![Latest release](https://img.shields.io/github/v/release/Weigh13/spelunkr-switch)](https://github.com/Weigh13/spelunkr-switch/releases/latest) [![YouTube](https://img.shields.io/badge/YouTube-The%20Logical%20Shaman-red?logo=youtube)](https://www.youtube.com/@thelogicalshaman) [![X](https://img.shields.io/badge/X-@LogicalShaman-black?logo=x)](https://x.com/LogicalShaman) [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-ff5e5b?logo=kofi&logoColor=white)](https://ko-fi.com/thelogicalshaman)
 
 **[spelunkr.tv](https://spelunkr.tv)** is free 24/7 cable TV built from the Internet Archive: themed channels of old broadcasts, Saturday-morning cartoons, commercials, game shows and B-movies, playing on a "live" schedule so everyone tuned in sees the same thing at the same time. It has an old-school TV guide, plus live chat and reactions.
 
@@ -76,7 +76,7 @@ With **[SPELUNKR for 3DS](https://github.com/Weigh13/spelunkr-3ds)** v1.2 or new
 **Menu > APP > 3DS remote** on the Switch turns it off or forgets paired 3DSes.
 
 ## Support
-SPELUNKR is free. If you enjoy it, you can support development on **[Patreon](https://www.patreon.com/cw/TheLogicalShaman)**, and follow along on **[YouTube](https://www.youtube.com/@thelogicalshaman)** and **[X](https://x.com/LogicalShaman)**.
+SPELUNKR is free. If you enjoy it, you can support development on **[Ko-fi](https://ko-fi.com/thelogicalshaman)**, and follow along on **[YouTube](https://www.youtube.com/@thelogicalshaman)** and **[X](https://x.com/LogicalShaman)**.
 
 ### Bitcoin
 Prefer Bitcoin? Scan the code with any Bitcoin wallet, or copy the address:
