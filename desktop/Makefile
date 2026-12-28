@@ -12,7 +12,7 @@ OUT     := build
 PKGS    := sdl2 SDL2_ttf libavcodec libavutil libswscale libcurl zlib
 UNAME   := $(shell uname -s)
 BUILD_ID ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
-APP_VERSION ?= 1.1.1
+APP_VERSION ?= 1.1.2
 UA      := spelunkr-pc/$(APP_VERSION) (PC; unofficial; +https://spelunkr.tv)
 
 ifneq (,$(findstring MINGW,$(UNAME))$(findstring MSYS,$(UNAME)))
